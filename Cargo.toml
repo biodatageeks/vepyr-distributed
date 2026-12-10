@@ -1,0 +1,38 @@
+[package]
+name = "vepyr-distributed"
+version = "0.1.0"
+edition = "2024"
+description = "Distributed variant annotation and cache building for VEPYR built on Apache DataFusion Distributed"
+license = "Apache-2.0"
+
+[dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
+
+datafusion = { version = "=55.2.0", features = ["parquet", "sql"] }
+datafusion-proto = { version = "=55.2.0", features = ["parquet"] }
+datafusion-distributed = { git = "https://github.com/datafusion-contrib/datafusion-distributed.git", tag = "v5.0.0" }
+
+datafusion-bio-function-vep = { git = "https://github.com/biodatageeks/datafusion-bio-functions.git", tag = "v0.27.1", features = ["cache-builder"] }
+datafusion-bio-format-vcf = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.0" }
+datafusion-bio-format-ensembl-cache = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.0" }
+datafusion-bio-format-core = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.0" }
+
+arrow = "59"
+parquet = "59"
+tonic = { version = "0.14.1", features = ["transport"] }
+prost = "0.14.1"
+tokio = { version = "1.48", features = ["full"] }
+futures = "0.3.31"
+async-trait = "0.1.89"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+url = "2.5.7"
+sha2 = "0.10"
+hex = "0.4"
+zstd = "0.13"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+strip = "symbols"
