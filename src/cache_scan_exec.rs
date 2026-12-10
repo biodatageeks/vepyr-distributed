@@ -17,7 +17,9 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, col, lit};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -73,13 +75,11 @@ pub fn parse_cache_source_type(s: &str) -> Result<CacheSourceType> {
     }
 }
 
-pub fn build_local_ensembl_provider(
-    cfg: &EnsemblScanConfig,
-) -> Result<Arc<dyn TableProvider>> {
+pub fn build_local_ensembl_provider(cfg: &EnsemblScanConfig) -> Result<Arc<dyn TableProvider>> {
     let kind = parse_entity_kind(&cfg.entity_kind)?;
     let source_type = parse_cache_source_type(&cfg.cache_source_type)?;
-    let mut opts = EnsemblCacheOptions::new(&cfg.raw_cache_root)
-        .with_cache_source_type(source_type);
+    let mut opts =
+        EnsemblCacheOptions::new(&cfg.raw_cache_root).with_cache_source_type(source_type);
     opts.target_partitions = Some(cfg.total_partitions.max(1));
     opts.preserve_sort_order = Some(cfg.preserve_sort_order);
     // Allow full intra-chromosome parallelism across the cluster by setting
@@ -108,9 +108,8 @@ impl EnsemblCacheScanExec {
         // `SortExec` and stream directly into `SortPreservingMergeExec`.
         let eq_props = if config.preserve_sort_order && config.chrom_filter.is_some() {
             if let Ok(si) = schema.index_of("start") {
-                let sort_exprs = vec![
-                    PhysicalSortExpr::new_default(Arc::new(Column::new("start", si))).asc(),
-                ];
+                let sort_exprs =
+                    vec![PhysicalSortExpr::new_default(Arc::new(Column::new("start", si))).asc()];
                 EquivalenceProperties::new_with_orderings(Arc::clone(&schema), [sort_exprs])
             } else {
                 EquivalenceProperties::new(Arc::clone(&schema))
@@ -219,14 +218,14 @@ impl ExecutionPlan for EnsemblCacheScanExec {
                 let scanned_plan = provider
                     .scan(&state, cfg.projection.as_ref(), &filters, None)
                     .await?;
-                let inner_plan: Arc<dyn ExecutionPlan> =
-                    if scanned_plan.name() == "SortPreservingMergeExec"
-                        && scanned_plan.children().len() == 1
-                    {
-                        Arc::clone(scanned_plan.children()[0])
-                    } else {
-                        scanned_plan
-                    };
+                let inner_plan: Arc<dyn ExecutionPlan> = if scanned_plan.name()
+                    == "SortPreservingMergeExec"
+                    && scanned_plan.children().len() == 1
+                {
+                    Arc::clone(scanned_plan.children()[0])
+                } else {
+                    scanned_plan
+                };
                 let actual_parts = inner_plan.properties().partitioning.partition_count();
                 if global_part >= actual_parts {
                     return Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -248,7 +247,10 @@ impl ExecutionPlan for EnsemblCacheScanExec {
         })
         .flatten();
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
     }
 }
 

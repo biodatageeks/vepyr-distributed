@@ -28,7 +28,10 @@ use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser, Debug)]
-#[command(name = "vepyr-coord", about = "DataFusion Distributed coordinator for VEPYR")]
+#[command(
+    name = "vepyr-coord",
+    about = "DataFusion Distributed coordinator for VEPYR"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -184,7 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Prepare output VCF header first
-            let input_provider = VcfTableProvider::new(vcf.clone(), Some(vec![]), Some(vec![]), None, false)?;
+            let input_provider =
+                VcfTableProvider::new(vcf.clone(), Some(vec![]), Some(vec![]), None, false)?;
             let raw_lines: Vec<String> = input_provider
                 .schema()
                 .metadata()
@@ -240,8 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let t_exec = Instant::now();
             let stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?;
-            let stats =
-                stream_vcf_chunks_to_writer(stream, &mut writer, zstd_passthrough).await?;
+            let stats = stream_vcf_chunks_to_writer(stream, &mut writer, zstd_passthrough).await?;
             writer.flush()?;
             drop(writer);
             let exec_and_write_s = t_exec.elapsed().as_secs_f64();

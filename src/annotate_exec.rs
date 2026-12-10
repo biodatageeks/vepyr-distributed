@@ -322,7 +322,7 @@ pub fn vep_annotate_scale_up_leaf_node_handler(
         (0..task_count).map(|_| Vec::new()).collect();
 
     let mut sorted = exec.all_partitions.clone();
-    sorted.sort_by(|a, b| b.estimated_bytes.cmp(&a.estimated_bytes));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.estimated_bytes));
 
     for spec in sorted {
         let min_t = task_loads
@@ -401,13 +401,7 @@ async fn annotate_one_partition(
     let ctx = SessionContext::new_with_config(local_cfg);
     register_vep_functions(&ctx);
 
-    let vcf_provider = VcfTableProvider::new(
-        config.vcf_path.clone(),
-        None,
-        None,
-        None,
-        false,
-    )?;
+    let vcf_provider = VcfTableProvider::new(config.vcf_path.clone(), None, None, None, false)?;
     let vcf_provider = match vcf_provider.with_record_layout() {
         Ok(p) => p,
         Err(_) => VcfTableProvider::new(config.vcf_path.clone(), None, None, None, false)?,
@@ -502,12 +496,18 @@ async fn annotate_one_partition(
     };
 
     let mut projection: Vec<String> = Vec::new();
-    for c in ["chrom", "start", "end", "id", "ref", "alt", "qual", "filter"] {
+    for c in [
+        "chrom", "start", "end", "id", "ref", "alt", "qual", "filter",
+    ] {
         if probe_schema.index_of(c).is_ok() {
             projection.push(c.to_string());
         }
     }
-    for c in [VCF_RAW_INFO_COLUMN, VCF_INFO_KEYS_COLUMN, VCF_FORMAT_KEYS_COLUMN] {
+    for c in [
+        VCF_RAW_INFO_COLUMN,
+        VCF_INFO_KEYS_COLUMN,
+        VCF_FORMAT_KEYS_COLUMN,
+    ] {
         if probe_schema.index_of(c).is_ok() {
             projection.push(c.to_string());
         }
@@ -648,10 +648,7 @@ fn restore_input_columns(batch: RecordBatch) -> Result<RecordBatch> {
     if !changed {
         return Ok(batch);
     }
-    let new_schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    ));
+    let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(new_schema, cols)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
@@ -698,9 +695,8 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    fs::create_dir_all(&tmp_dir).map_err(|e| {
-        DataFusionError::Execution(format!("Failed to create spool dir: {e}"))
-    })?;
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| DataFusionError::Execution(format!("Failed to create spool dir: {e}")))?;
 
     let mut part_files: BTreeMap<u32, BufWriter<File>> = BTreeMap::new();
     let mut total_rows: u64 = 0;
@@ -752,9 +748,8 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
                     DataFusionError::Execution(format!("Write spool len failed: {e}"))
                 })?;
             }
-            w.write_all(comp).map_err(|e| {
-                DataFusionError::Execution(format!("Write spool data failed: {e}"))
-            })?;
+            w.write_all(comp)
+                .map_err(|e| DataFusionError::Execution(format!("Write spool data failed: {e}")))?;
         }
     }
 
@@ -795,9 +790,8 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
                 r.read_exact(&mut comp).map_err(|e| {
                     DataFusionError::Execution(format!("Read spool frame failed: {e}"))
                 })?;
-                let plain = zstd::decode_all(comp.as_slice()).map_err(|e| {
-                    DataFusionError::Execution(format!("zstd decode failed: {e}"))
-                })?;
+                let plain = zstd::decode_all(comp.as_slice())
+                    .map_err(|e| DataFusionError::Execution(format!("zstd decode failed: {e}")))?;
                 writer
                     .write_all(&plain)
                     .map_err(|e| DataFusionError::Execution(format!("Write VCF failed: {e}")))?;

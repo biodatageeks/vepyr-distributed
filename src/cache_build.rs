@@ -1,7 +1,9 @@
 //! Distributed intra-chromosome Ensembl cache builder driven by
 //! `datafusion-distributed` over Arrow Flight gRPC.
 
-use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array};
+use arrow::array::{
+    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::TableProvider;
@@ -240,82 +242,86 @@ pub async fn build_distributed_cache_chrom(
                 }
             }
 
-            let (out_schema, final_batches): (SchemaRef, Vec<RecordBatch>) =
-                if kind == EnsemblEntityKind::Transcript {
-                    let sid_idx = base_schema.index_of("stable_id")?;
-                    let mut ids: Vec<String> = Vec::new();
-                    for b in &batches {
-                        let col = b.column(sid_idx);
-                        if let Some(s) = col.as_any().downcast_ref::<StringArray>() {
-                            for r in 0..b.num_rows() {
-                                if !s.is_null(r) {
-                                    ids.push(s.value(r).to_string());
-                                }
+            let (out_schema, final_batches): (SchemaRef, Vec<RecordBatch>) = if kind
+                == EnsemblEntityKind::Transcript
+            {
+                let sid_idx = base_schema.index_of("stable_id")?;
+                let mut ids: Vec<String> = Vec::new();
+                for b in &batches {
+                    let col = b.column(sid_idx);
+                    if let Some(s) = col.as_any().downcast_ref::<StringArray>() {
+                        for r in 0..b.num_rows() {
+                            if !s.is_null(r) {
+                                ids.push(s.value(r).to_string());
                             }
-                        } else if let Some(s) =
-                            col.as_any().downcast_ref::<arrow::array::StringViewArray>()
-                        {
-                            for r in 0..b.num_rows() {
-                                if !s.is_null(r) {
-                                    ids.push(s.value(r).to_string());
-                                }
+                        }
+                    } else if let Some(s) =
+                        col.as_any().downcast_ref::<arrow::array::StringViewArray>()
+                    {
+                        for r in 0..b.num_rows() {
+                            if !s.is_null(r) {
+                                ids.push(s.value(r).to_string());
                             }
                         }
                     }
-                    ids.sort_unstable();
-                    ids.dedup();
-                    let uid_map: std::collections::HashMap<String, u32> = ids
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, id)| (id, i as u32))
-                        .collect();
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                let uid_map: std::collections::HashMap<String, u32> = ids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| (id, i as u32))
+                    .collect();
 
-                    let mut fields: Vec<Field> = base_schema
-                        .fields()
-                        .iter()
-                        .map(|f| f.as_ref().clone())
-                        .collect();
-                    fields.push(Field::new("transcript_uid", DataType::UInt32, false));
-                    let with_meta = with_cache_identity_metadata(
-                        &Schema::new_with_metadata(fields, base_schema.metadata().clone()),
-                        cache_source_type,
-                        "116",
-                    );
-                    let out_s = Arc::new(with_meta);
-                    let mut out_b = Vec::with_capacity(batches.len());
-                    for b in batches {
-                        let col = b.column(sid_idx);
-                        let mut uids = Vec::with_capacity(b.num_rows());
-                        if let Some(s) = col.as_any().downcast_ref::<StringArray>() {
-                            for r in 0..b.num_rows() {
-                                uids.push(*uid_map.get(s.value(r)).unwrap_or(&0));
-                            }
-                        } else if let Some(s) =
-                            col.as_any().downcast_ref::<arrow::array::StringViewArray>()
-                        {
-                            for r in 0..b.num_rows() {
-                                uids.push(*uid_map.get(s.value(r)).unwrap_or(&0));
-                            }
+                let mut fields: Vec<Field> = base_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone())
+                    .collect();
+                fields.push(Field::new("transcript_uid", DataType::UInt32, false));
+                let with_meta = with_cache_identity_metadata(
+                    &Schema::new_with_metadata(fields, base_schema.metadata().clone()),
+                    cache_source_type,
+                    "116",
+                );
+                let out_s = Arc::new(with_meta);
+                let mut out_b = Vec::with_capacity(batches.len());
+                for b in batches {
+                    let col = b.column(sid_idx);
+                    let mut uids = Vec::with_capacity(b.num_rows());
+                    if let Some(s) = col.as_any().downcast_ref::<StringArray>() {
+                        for r in 0..b.num_rows() {
+                            uids.push(*uid_map.get(s.value(r)).unwrap_or(&0));
                         }
-                        let mut cols = b.columns().to_vec();
-                        cols.push(Arc::new(UInt32Array::from(uids)) as ArrayRef);
-                        out_b.push(RecordBatch::try_new(Arc::clone(&out_s), cols)?);
+                    } else if let Some(s) =
+                        col.as_any().downcast_ref::<arrow::array::StringViewArray>()
+                    {
+                        for r in 0..b.num_rows() {
+                            uids.push(*uid_map.get(s.value(r)).unwrap_or(&0));
+                        }
                     }
-                    (out_s, out_b)
-                } else {
-                    let with_meta =
-                        with_cache_identity_metadata(base_schema.as_ref(), cache_source_type, "116");
-                    let out_s = Arc::new(with_meta);
-                    let out_b = batches
-                        .into_iter()
-                        .map(|b| RecordBatch::try_new(Arc::clone(&out_s), b.columns().to_vec()))
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    (out_s, out_b)
-                };
+                    let mut cols = b.columns().to_vec();
+                    cols.push(Arc::new(UInt32Array::from(uids)) as ArrayRef);
+                    out_b.push(RecordBatch::try_new(Arc::clone(&out_s), cols)?);
+                }
+                (out_s, out_b)
+            } else {
+                let with_meta =
+                    with_cache_identity_metadata(base_schema.as_ref(), cache_source_type, "116");
+                let out_s = Arc::new(with_meta);
+                let out_b = batches
+                    .into_iter()
+                    .map(|b| RecordBatch::try_new(Arc::clone(&out_s), b.columns().to_vec()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                (out_s, out_b)
+            };
 
             let props = point_lookup_writer_properties(&out_schema, &["start"]);
             let file = File::create(&shard_path).map_err(|e| {
-                DataFusionError::Execution(format!("Failed to create '{}': {e}", shard_path.display()))
+                DataFusionError::Execution(format!(
+                    "Failed to create '{}': {e}",
+                    shard_path.display()
+                ))
             })?;
             let mut writer = ArrowWriter::try_new(file, Arc::clone(&out_schema), Some(props))
                 .map_err(|e| DataFusionError::Execution(format!("ArrowWriter init failed: {e}")))?;
@@ -327,9 +333,9 @@ pub async fn build_distributed_cache_chrom(
                     DataFusionError::Execution(format!("ArrowWriter write failed: {e}"))
                 })?;
             }
-            writer
-                .close()
-                .map_err(|e| DataFusionError::Execution(format!("ArrowWriter close failed: {e}")))?;
+            writer.close().map_err(|e| {
+                DataFusionError::Execution(format!("ArrowWriter close failed: {e}"))
+            })?;
             total_rows
         }
     };
@@ -338,7 +344,11 @@ pub async fn build_distributed_cache_chrom(
     let file_bytes = std::fs::metadata(&shard_path).map(|m| m.len()).unwrap_or(0);
 
     // Update entity manifest deterministically
-    let manifest = ChromManifest::new(vec![ChromDatasetEntry::new(manifest_chrom, file_name, rows)]);
+    let manifest = ChromManifest::new(vec![ChromDatasetEntry::new(
+        manifest_chrom,
+        file_name,
+        rows,
+    )]);
     manifest.merge_write_to_entity_dir(&entity_dir)?;
 
     Ok(DistributedCacheBuildResult {

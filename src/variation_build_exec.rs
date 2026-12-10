@@ -126,8 +126,8 @@ pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<HashSet<i64>> {
     let count = raw.len() / 8;
     let mut set = HashSet::with_capacity(count);
     let mut cur: i64 = 0;
-    for chunk in raw.chunks_exact(8) {
-        let delta = i64::from_le_bytes(chunk.try_into().unwrap());
+    for chunk in raw.as_chunks::<8>().0 {
+        let delta = i64::from_le_bytes(*chunk);
         cur = cur.wrapping_add(delta);
         set.insert(cur);
     }
@@ -259,12 +259,14 @@ async fn run_variation_worker_partition(
 ) -> Result<()> {
     let warm_starts = decompress_warm_starts(&cfg.warm_starts_zstd)?;
     let source_type = parse_cache_source_type(&cfg.meta.cache_source_type)?;
-    let mut opts = EnsemblCacheOptions::new(&cfg.meta.raw_cache_root)
-        .with_cache_source_type(source_type);
+    let mut opts =
+        EnsemblCacheOptions::new(&cfg.meta.raw_cache_root).with_cache_source_type(source_type);
     opts.target_partitions = Some(cfg.meta.total_partitions.max(1));
     opts.preserve_sort_order = Some(true);
     let provider = EnsemblCacheTableProvider::for_entity(EnsemblEntityKind::Variation, opts)
-        .map_err(|e| DataFusionError::Execution(format!("EnsemblCacheTableProvider failed: {e}")))?;
+        .map_err(|e| {
+            DataFusionError::Execution(format!("EnsemblCacheTableProvider failed: {e}"))
+        })?;
 
     let full_schema = provider.schema();
     let forbidden: HashSet<&str> = VARIATION_FORBIDDEN_COLUMNS.iter().copied().collect();
@@ -302,13 +304,12 @@ async fn run_variation_worker_partition(
     // in a local `SortPreservingMergeExec` (1 output partition) when
     // `preserve_sort_order=true`. Unwrap it so each remote worker executes only
     // its own disjoint BGZF byte-range partition `global_part`!
-    let inner_plan: Arc<dyn ExecutionPlan> = if scanned_plan.name() == "SortPreservingMergeExec"
-        && scanned_plan.children().len() == 1
-    {
-        Arc::clone(scanned_plan.children()[0])
-    } else {
-        scanned_plan
-    };
+    let inner_plan: Arc<dyn ExecutionPlan> =
+        if scanned_plan.name() == "SortPreservingMergeExec" && scanned_plan.children().len() == 1 {
+            Arc::clone(scanned_plan.children()[0])
+        } else {
+            scanned_plan
+        };
     let actual_parts = inner_plan.properties().partitioning.partition_count();
     log::info!(
         "VepVariationBuildExec: chrom={} global_part={} actual_parts={} requested={}",
@@ -394,10 +395,9 @@ async fn run_variation_worker_partition(
     }
 
     let chunk_schema = variation_chunk_schema();
-    for (tier_idx, writer_opt, path) in [
-        (0i8, warm_writer, warm_path),
-        (1i8, cold_writer, cold_path),
-    ] {
+    for (tier_idx, writer_opt, path) in
+        [(0i8, warm_writer, warm_path), (1i8, cold_writer, cold_path)]
+    {
         let Some(w) = writer_opt else {
             continue;
         };
@@ -496,9 +496,11 @@ fn split_variation_tiers_single_pass(
             DataFusionError::Execution(format!("variation source batch missing column {name}"))
         })?;
         if name == "start" || name == "end" {
-            columns.push(cast(batch.column(index).as_ref(), &DataType::UInt32).map_err(|e| {
-                DataFusionError::Execution(format!("cast {name} to UInt32 failed: {e}"))
-            })?);
+            columns.push(
+                cast(batch.column(index).as_ref(), &DataType::UInt32).map_err(|e| {
+                    DataFusionError::Execution(format!("cast {name} to UInt32 failed: {e}"))
+                })?,
+            );
         } else {
             columns.push(batch.column(index).clone());
         }

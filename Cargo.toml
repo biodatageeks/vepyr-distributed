@@ -2,8 +2,13 @@
 name = "vepyr-distributed"
 version = "0.1.0"
 edition = "2024"
-description = "Distributed variant annotation and cache building for VEPYR built on Apache DataFusion Distributed"
+rust-version = "1.94.0"
+description = "Distributed intra-chromosome variant annotation and Ensembl Parquet cache construction for VEPYR built on Apache DataFusion Distributed"
 license = "Apache-2.0"
+repository = "https://github.com/biodatageeks/vepyr-distributed"
+homepage = "https://github.com/biodatageeks/vepyr-distributed"
+keywords = ["bioinformatics", "vep", "datafusion", "arrow-flight", "distributed"]
+categories = ["science::bioinformatics", "database"]
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false, features = ["v2"] }

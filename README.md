@@ -1,47 +1,78 @@
 # vepyr-distributed
 
-Distributed variant annotation and Ensembl Parquet cache construction for **VEPYR**, built on top of **[Apache DataFusion Distributed](https://datafusion-contrib.github.io/datafusion-distributed/)** (`v5.0.0`, Arrow Flight gRPC).
+[![CI](https://github.com/biodatageeks/vepyr-distributed/actions/workflows/ci.yml/badge.svg)](https://github.com/biodatageeks/vepyr-distributed/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
+[![DataFusion](https://img.shields.io/badge/DataFusion-55.2-blue.svg)](https://datafusion.apache.org/)
+[![DataFusion Distributed](https://img.shields.io/badge/DataFusion%20Distributed-5.0-24B064.svg)](https://datafusion-contrib.github.io/datafusion-distributed/)
 
-Instead of splitting whole chromosomes via external scripts (`bcftools` scatter/gather) or building a custom task queue from scratch, `vepyr-distributed` generalizes VEPYR's existing **intra-chromosome balanced partitioning** across physically separate cluster nodes using DataFusion's distributed physical planner, custom `ExecutionPlan` extensions, and Arrow Flight transport — reusing upstream `datafusion-bio-functions` (`v0.27.1`) and `datafusion-bio-formats` (`v1.17.0`) directly with zero forks.
+Distributed intra-chromosome variant annotation and Ensembl Parquet cache construction for **[vepyr](https://github.com/biodatageeks/vepyr)**, built on **[Apache DataFusion Distributed](https://datafusion-contrib.github.io/datafusion-distributed/)** over Arrow Flight gRPC.
 
-## Architecture
+## Overview
 
-`vepyr-distributed` compiles to two native Rust binaries:
-- `vepyr_worker`: Stateless Arrow Flight gRPC worker daemon executing remote DataFusion stage plans decoded via `VepDistributedCodec`.
-- `vepyr_coord`: Coordinator CLI (`annotate` and `build-cache`) wiring `datafusion-distributed` (`with_distributed_planner()`, `with_distributed_user_codec(VepDistributedCodec)`, and custom `DesiredTaskCountHandler` / `ScaleUpLeafNodeHandler` hooks).
+`vepyr-distributed` generalizes VEPYR's single-node **intra-chromosome balanced partitioning** across physically separate cluster nodes using DataFusion's distributed physical planner, custom `ExecutionPlan` extensions, and Arrow Flight transport.
 
-### 1. Distributed Intra-Chromosome Variant Annotation (`annotate`)
-- **Partitioning (`src/partitioner.rs`)**: Reuses `datafusion_bio_format_vcf::storage::estimate_sizes_from_tbi` and `datafusion_bio_format_core::partition_balancer::balance_partitions` to divide any indexed VCF (either a single chromosome such as `chr1` or a full genome `chr1–22`) into byte-balanced 1-based closed genomic intervals.
-- **Distributed execution (`src/annotate_exec.rs`)**: `VepAnnotateExec` distributes balanced partition specs across remote `vepyr_worker` nodes via `DistributedExec -> CoalescePartitionsExec -> NetworkCoalesceExec -> VepAnnotateExec`. Each worker invokes `datafusion-bio-function-vep`'s native `annotate_vep()` UDTF with exact `"regions"` predicates, formats VCF body lines via `batch_to_vcf_lines_for_file_format`, and compresses chunks with `zstd` level 1 (~24× wire reduction) before streaming over Arrow Flight gRPC.
-- **O(1) RAM deterministic assembly**: The coordinator spools incoming frames into per-partition temporary files and reassembles them in exact canonical genomic order. When writing `.vcf.zst`, already-valid RFC 8878 zstd frames are concatenated directly with **zero decompression and zero recompression** on the coordinator.
+It is the distributed companion to [vepyr](https://github.com/biodatageeks/vepyr), [datafusion-bio-functions](https://github.com/biodatageeks/datafusion-bio-functions), and [datafusion-bio-formats](https://github.com/biodatageeks/datafusion-bio-formats) — reusing their upstream crates directly (`v0.27.1` and `v1.17.0`, pinned to DataFusion `55.2` / Arrow `59` / Parquet `59`) with **zero forks**, zero `bcftools` scatter/gather steps, and bit-exact SHA-256 parity against Ensembl VEP 116.
 
-### 2. Distributed Intra-Chromosome Cache Construction (`build-cache`)
-- **Context entities (`transcript`, `exon`, `regulatory`, `motif`, `translation`)** (`src/cache_scan_exec.rs`, `src/cache_build.rs`): `EnsemblCacheScanExec` fans out 1 Mb Ensembl Storable region files across workers. Standard DataFusion Distributed SQL (`build_export_query`) executes end-to-end across the cluster, including multi-stage `NetworkShuffleExec` hash partitioning by `(chrom, stable_id)` and distributed `BoundedWindowAggExec(row_number())` deduplication, attaching deterministic `transcript_uid` and VEP cache identity metadata.
-- **Variation entity (`variation`)** (`src/variation_build_exec.rs`): Two-stage distributed pipeline over BGZF byte-range partitions of `all_vars.gz` (unwrapping `EnsemblCacheTableProvider`'s local `SortPreservingMergeExec` so every worker scans its own disjoint BGZF range):
-  1. **Stage 1 (Warm-tier discovery)**: Distributed SQL over `EnsemblCacheScanExec` pushes allele-frequency filters to workers and collects `warm_starts` (`AF >= 0.01`, ±1 bp radius).
-  2. **Stage 2 (Single-pass parallel Parquet build + zero-recompression splicing)**: `VepVariationBuildExec` scans each BGZF slice once, splits rows into `tier = 0` (warm) and `tier = 1` (cold), runs `encode_variation_batch` and `VariationParquetShardWriter` (`zstd(3)`, 4 KiB pages, `ColumnIndex`/`OffsetIndex`) **in parallel on the workers**, and streams finished Parquet bytes over Arrow Flight. The coordinator splices all row groups in `(tier, part_idx)` order via `parquet::file::writer::SerializedRowGroupWriter::append_column` — **zero decompression and zero recompression**, preserving `ColumnIndex` and `OffsetIndex` byte offsets for VEPYR's `PageDir`.
+## Components
 
-## Building
+| Component | Description | Status |
+|-----------|-------------|--------|
+| **[vepyr_worker](src/bin/vepyr_worker.rs)** | Stateless Arrow Flight gRPC worker daemon executing remote DataFusion stages decoded via `VepDistributedCodec` | ✅ |
+| **[vepyr_coord](src/bin/vepyr_coord.rs)** | Coordinator CLI (`annotate`, `build-cache`) wiring `datafusion-distributed` planner hooks and deterministic assembly | ✅ |
+| **[partitioner](src/partitioner.rs)** | Tabix-based intra-chromosome byte-balanced partitioning reusing `estimate_sizes_from_tbi` and `balance_partitions` | ✅ |
+| **[annotate_exec](src/annotate_exec.rs)** | `VepAnnotateExec` leaf operator (`annotate_vep(regions)`), zstd wire framing, O(1) RAM coordinator spooler, RFC 8878 `.vcf.zst` passthrough | ✅ |
+| **[cache_scan_exec](src/cache_scan_exec.rs)** | `EnsemblCacheScanExec` leaf operator fanning out Storable 1 Mb files and unwrapped BGZF ranges for distributed SQL | ✅ |
+| **[variation_build_exec](src/variation_build_exec.rs)** | Single-pass `VepVariationBuildExec` with worker-side `zstd(3)` + `PageIndex` Parquet encoding and coordinator zero-recompression row-group splicing (`append_column`) | ✅ |
+| **[codec](src/codec.rs)** | `VepDistributedCodec` (`PhysicalExtensionCodec`) serializing VEPYR leaf plans in a Prost envelope over Arrow Flight | ✅ |
 
-Requires Rust stable `>= 1.94` (tested with `rustc 1.100.1`, edition 2024):
+## Documentation
+
+| Document | Contents |
+|----------|----------|
+| **[Architecture](docs/architecture.md)** | Distributed physical plans, `VepDistributedCodec`, intra-chromosome partitioning, RFC 8878 `.vcf.zst` passthrough, and zero-recompression Parquet splicing |
+| **[Cluster Deployment](docs/cluster-deployment.md)** | Multi-node Linux / GCP setup, worker daemon management, CLI flags, and end-to-end SHA-256 parity verification |
+| **[Contributing](CONTRIBUTING.md)** | Conventional Commits, formatting, linting, and testing guidelines |
+
+## Features
+
+### Distributed Variant Annotation (`annotate`)
+
+- **Intra-Chromosome Balanced Partitioning**: Splits any indexed VCF — including a single large chromosome like `chr1` or a full human genome `chr1–22` — into byte-balanced 1-based closed genomic intervals using `datafusion-bio-formats`'s `.tbi` estimator and `balance_partitions`
+- **No Scatter / Gather Bottleneck**: Eliminates external `bcftools` splitting and merging; workers read only their assigned intervals directly through `annotate_vep()` with `"regions"` row gating
+- **~24× Wire Compression**: Workers format VCF body lines and emit independent RFC 8878 `zstd` frames (29.4 GB HG002 genome → 1.20 GiB over Arrow Flight)
+- **Zero-Recompression Assembly & Constant Coordinator Memory**: Coordinator spools frames in O(1) RAM (`< 200 MiB`) and concatenates `.vcf.zst` frames directly without decompressing or recompressing
+- **Bit-Exact Determinism**: Deterministic `partition_idx` ordering produces identical SHA-256 VCF body digests across $M \in \{1, 2, 4\}$ nodes and matches Ensembl VEP 116 bit-for-bit
+
+### Distributed Ensembl Cache Construction (`build-cache`)
+
+- **Context Entities (`transcript`, `exon`, `regulatory`, `motif`, `translation`)**: Runs unmodified `build_export_query()` SQL over `datafusion-distributed` with multi-stage `NetworkShuffleExec` hash deduplication (`row_number() PARTITION BY chrom, stable_id`) and deterministic `transcript_uid` assignment
+- **Variation Entity (`variation`)**: Two-stage distributed pipeline over BGZF byte-range partitions of `all_vars.gz` (unwrapping `EnsemblCacheTableProvider`'s local `SortPreservingMergeExec` so all workers scan disjoint BGZF slices):
+  - **Stage 1**: Distributed warm-tier frequency discovery (`AF >= 0.01`, ±1 bp radius) with delta+zstd broadcast
+  - **Stage 2**: Single-pass worker-side `encode_variation_batch` + `VariationParquetShardWriter` (`zstd(3)`, 4 KiB pages, `ColumnIndex`/`OffsetIndex`), followed by **zero-recompression Parquet row-group splicing** on the coordinator via `SerializedRowGroupWriter::append_column`
+- **Full `PageDir` Compatibility**: Automatically remaps `ColumnIndex` and `OffsetIndex` byte offsets during splicing; annotating on distributed-built `transcript` + `variation` shards yields 100% bit-exact SHA-256 parity with VEP 116
+
+## Quick Start
+
+### 1. Build release binaries
 
 ```bash
 cargo build --release --bins
-cargo test
 ```
 
-## Usage
+### 2. Start `vepyr_worker` daemons
 
-### Start workers (on each worker node)
+Run on each worker node (or on separate local ports for local multi-worker testing):
 
 ```bash
 ./target/release/vepyr_worker --listen 0.0.0.0:9001
 ```
 
-### Run distributed intra-chromosome annotation
+### 3. Distributed intra-chromosome annotation
+
+Annotate a single large chromosome (`chr1` split into 8 balanced partitions across 4 nodes):
 
 ```bash
-# Single chromosome (e.g. chr1 split into 8 balanced intra-chromosome partitions across 4 nodes)
 ./target/release/vepyr_coord annotate \
   --workers http://worker-1:9001,http://worker-2:9001,http://worker-3:9001,http://worker-4:9001 \
   --vcf /data/input/HG002_normalized.vcf.gz \
@@ -51,9 +82,13 @@ cargo test
   --chrom chr1 \
   --partitions 8 \
   --local-workers 1 \
-  --partitions-per-task 2
+  --partitions-per-task 2 \
+  --show-plan
+```
 
-# Full genome chr1-22 (32 balanced intra-chromosome partitions, no scatter/gather)
+Annotate a full human genome (`chr1–22`, 32 balanced partitions, no `bcftools` scatter/gather):
+
+```bash
 ./target/release/vepyr_coord annotate \
   --workers http://worker-1:9001,http://worker-2:9001,http://worker-3:9001,http://worker-4:9001 \
   --vcf /data/input/HG002_normalized.vcf.gz \
@@ -65,10 +100,17 @@ cargo test
   --partitions-per-task 2
 ```
 
-### Run distributed intra-chromosome cache build
+Verify canonical VCF body SHA-256 parity:
 
 ```bash
-# Context entity (e.g. transcript chr1 with distributed NetworkShuffleExec deduplication)
+zstdcat /data/scratch/hg002.vcf.zst | grep -v '^#' | sha256sum
+```
+
+### 4. Distributed intra-chromosome cache build
+
+Context entity (`transcript` with distributed `NetworkShuffleExec` hash deduplication):
+
+```bash
 ./target/release/vepyr_coord build-cache \
   --workers http://worker-1:9001,http://worker-2:9001,http://worker-3:9001,http://worker-4:9001 \
   --raw-cache /data/raw_cache/homo_sapiens_merged/116_GRCh38 \
@@ -78,8 +120,11 @@ cargo test
   --chrom 1 \
   --partitions-per-task 2 \
   --show-plan
+```
 
-# Variation entity (BGZF byte-range partitioning + zero-recompression Parquet splicing)
+Variation entity (BGZF byte-range partitioning + zero-recompression Parquet splicing):
+
+```bash
 ./target/release/vepyr_coord build-cache \
   --workers http://worker-1:9001,http://worker-2:9001,http://worker-3:9001,http://worker-4:9001 \
   --raw-cache /data/raw_cache/homo_sapiens_merged/116_GRCh38 \
@@ -91,6 +136,78 @@ cargo test
   --show-plan
 ```
 
+## Validated Results
+
+Preliminary verification runs on a 5-node GCP cluster (`master`: `e2-small`, `worker-1..4`: `n2-highmem-2`, 2 vCPU / 16 GiB RAM each, `europe-central2-a`), HG002 GRCh38 + Ensembl VEP 116 `merged` cache:
+
+| Workload | Rows | $M = 1$ | $M = 2$ | $M = 4$ | Speedup ($M = 4$) | Parity |
+|----------|-----:|--------:|--------:|--------:|------------------:|--------|
+| `annotate` full genome (`chr1–22`, 32 parts) | 4,096,123 | 938.6 s\* | 488.1 s | **254.1 s** | **3.69×** (92.3% eff.) | Exact wire-byte & SHA-256 |
+| `annotate` single chrom (`chr1`, 2/4/8 parts) | 323,430 | 81.0 s | 41.5 s | **26.6 s** | **3.05×** (76.2% eff.) | Bit-exact (`e9703e5e…`) |
+| `build-cache` `transcript chr1` (`NetworkShuffleExec`) | 83,024 | 51.1 s | 32.4 s | **18.2 s** | **2.80×** (70.1% eff.) | Exact row count + `transcript_uid` |
+| `build-cache` `variation chr22` (BGZF + splicing) | 15,148,238 | 87.5 s | 48.8 s | **31.0 s** | **2.83×** (70.7% eff.) | Bit-exact E2E VEP 116 (`19efe3c7…`) |
+| `build-cache` `variation chr1` (BGZF + splicing) | 144,862,602 | 775.5 s | 496.3 s | **286.4 s** | **2.71×** (67.7% eff.) | Exact row count + `PageDir` |
+
+*\*Single-node `local` baseline (`vepyr 0.11.0`, `workers=2` on `n2-highmem-2`, mean of $n=5$).*
+
+## Development
+
+### Build
+
+```bash
+cargo build --release --bins
+```
+
+### Test
+
+```bash
+cargo test --lib
+```
+
+### Format
+
+```bash
+cargo fmt --all
+```
+
+### Lint
+
+```bash
+cargo clippy --all-targets -- -D warnings
+```
+
+### Documentation
+
+```bash
+cargo doc --no-deps --open
+```
+
+## Requirements
+
+- Rust 1.94.0 or later (Edition 2024)
+- Git (for building upstream crates pinned by git tag)
+
+## Related Projects
+
+- [vepyr](https://github.com/biodatageeks/vepyr) — Rust reimplementation of Ensembl VEP with Python/Polars API
+- [datafusion-bio-functions](https://github.com/biodatageeks/datafusion-bio-functions) — DataFusion UDFs and `annotate_vep()` engine
+- [datafusion-bio-formats](https://github.com/biodatageeks/datafusion-bio-formats) — DataFusion table providers and partition balancers for bioinformatics formats
+- [vepyr-plugins](https://github.com/biodatageeks/vepyr-plugins) — Declarative plugin cache manifests (CADD, SpliceAI, AlphaMissense, ClinVar, dbNSFP)
+- [vepyr-diffly](https://github.com/biodatageeks/vepyr-diffly) — Semantic VEP vs VEPYR parity verification and reproducibility suite
+- [datafusion-distributed](https://github.com/datafusion-contrib/datafusion-distributed) — Distributed execution layer for Apache DataFusion
+
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Licensed under Apache-2.0. See [LICENSE](LICENSE) for details.
+
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for commit and PR guidelines.
+
+## Acknowledgments
+
+This project builds upon:
+- [Apache DataFusion](https://datafusion.apache.org/) — Extensible query execution engine
+- [Apache DataFusion Distributed](https://datafusion-contrib.github.io/datafusion-distributed/) — Arrow Flight distributed physical planner and runtime
+- [Apache Arrow / Parquet (arrow-rs)](https://github.com/apache/arrow-rs) — Columnar memory format and low-level `SerializedRowGroupWriter::append_column` splicing
+- [BiodataGeeks](https://github.com/biodatageeks) — `vepyr`, `datafusion-bio-formats`, and `datafusion-bio-functions`

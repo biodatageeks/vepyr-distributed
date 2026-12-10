@@ -1,0 +1,110 @@
+# Cluster Deployment & Reproducibility Guide
+
+This guide describes how to deploy `vepyr-distributed` on a multi-node Linux cluster (e.g., GCP `europe-central2-a` with 1 coordinator `e2-small` and $M \in \{1, 2, 4\}$ workers `n2-highmem-2`) and verify bit-exact parity.
+
+## Prerequisites
+
+- Linux `x86_64` or macOS `arm64`, Rust `>= 1.94.0`
+- Internal TCP connectivity between coordinator and workers on the Arrow Flight port (default `9001`)
+- Identical local paths on all worker nodes for:
+  - Input indexed VCF + `.tbi` (e.g. `/data/input/HG002_normalized.vcf.gz{,.tbi}`)
+  - Reference FASTA + `.fai` (e.g. `/data/ref/Homo_sapiens.GRCh38.dna.primary_assembly.fa{,.fai}`)
+  - VEPYR Parquet cache directory for `annotate` (e.g. `/data/cache_v011_chr1_22`)
+  - Raw Ensembl VEP cache root for `build-cache` (e.g. `/data/raw_cache/homo_sapiens_merged/116_GRCh38`)
+- On the coordinator node:
+  - Input `.vcf.gz` + `.tbi` (for partition planning via `.tbi`)
+  - Cache manifests (`chrom_manifest.json`) + one metadata shard (e.g., `chr22.parquet`) + FASTA `.fai` (for VCF header generation in `annotate`)
+  - Raw Ensembl cache `info.txt` + schema sample (for SQL planning in `build-cache`)
+
+## 1. Build & Distribute Binaries
+
+Build release binaries on a Linux worker node (or CI runner):
+
+```bash
+cargo build --release --bins
+```
+
+Copy `target/release/vepyr_worker` to `/data/bin/vepyr_worker` on all worker nodes and `target/release/vepyr_coord` to `/data/bin/vepyr_coord` on the coordinator node (and on `worker-1` if measuring single-node $M = 1$ baselines on identical worker hardware).
+
+## 2. Start Worker Daemons
+
+On each worker node (`worker-1..4`):
+
+```bash
+nohup /data/bin/vepyr_worker --listen 0.0.0.0:9001 </dev/null >/data/scratch/vepyr_worker.log 2>&1 &
+```
+
+Verify port reachability from the coordinator:
+
+```bash
+for ip in 10.186.0.11 10.186.0.8 10.186.0.9 10.186.0.10; do
+  bash -c "exec 3<>/dev/tcp/$ip/9001" 2>/dev/null && echo "$ip:9001 OK" || echo "$ip:9001 FAIL"
+done
+```
+
+## 3. Running Distributed Benchmarks
+
+### Annotation (Single Chromosome `chr1` & Full Genome `chr1–22`)
+
+Recommended settings on 2-vCPU workers (`n2-highmem-2`): `--local-workers 1 --partitions-per-task 2` (2 concurrent streams per node matching 2 vCPUs without oversubscription).
+
+```bash
+W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http://10.186.0.10:9001"
+
+# Single chromosome chr1 (8 balanced intra-chromosome partitions)
+/data/bin/vepyr_coord annotate \
+  --workers "$W4" \
+  --vcf /data/input/HG002_normalized.vcf.gz \
+  --cache /data/cache_v011_chr1_22 \
+  --fasta /data/ref/Homo_sapiens.GRCh38.dna.primary_assembly.fa \
+  --out /data/scratch/chr1_m4.vcf.zst \
+  --chrom chr1 \
+  --partitions 8 \
+  --local-workers 1 \
+  --partitions-per-task 2
+
+# Full genome chr1-22 (32 balanced intra-chromosome partitions)
+/data/bin/vepyr_coord annotate \
+  --workers "$W4" \
+  --vcf /data/input/HG002_normalized.vcf.gz \
+  --cache /data/cache_v011_chr1_22 \
+  --fasta /data/ref/Homo_sapiens.GRCh38.dna.primary_assembly.fa \
+  --out /data/scratch/hg002_m4.vcf.zst \
+  --partitions 32 \
+  --local-workers 1 \
+  --partitions-per-task 2
+```
+
+### Cache Construction (`transcript` & `variation`)
+
+```bash
+# Context entity (distributed NetworkShuffleExec deduplication)
+/data/bin/vepyr_coord build-cache \
+  --workers "$W4" \
+  --raw-cache /data/raw_cache/homo_sapiens_merged/116_GRCh38 \
+  --out /data/scratch/cache_out \
+  --entity transcript \
+  --source-type merged \
+  --chrom 1 \
+  --partitions-per-task 2
+
+# Variation entity (unwrapped BGZF partitions + zero-recompression Parquet splicing)
+/data/bin/vepyr_coord build-cache \
+  --workers "$W4" \
+  --raw-cache /data/raw_cache/homo_sapiens_merged/116_GRCh38 \
+  --out /data/scratch/cache_out \
+  --entity variation \
+  --source-type merged \
+  --chrom 1 \
+  --partitions-per-task 2
+```
+
+## 4. End-to-End Parity Verification
+
+Each `vepyr_coord` run emits a structured JSON report containing `rows`, `wire_zstd_bytes`, `plan_s`, `flight_exec_s`, `assemble_s`, and `total_s`. To verify canonical VCF body SHA-256 on `.vcf.zst` output:
+
+```bash
+zstdcat /data/scratch/chr1_m4.vcf.zst | grep -v '^#' | sha256sum
+```
+
+To verify end-to-end cache correctness, point `--cache` to a cache directory containing the distributed-built `transcript` and `variation` shards and compare the resulting VCF body SHA-256 against Ensembl VEP 116.
