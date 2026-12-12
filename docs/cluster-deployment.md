@@ -50,6 +50,8 @@ done
 
 Recommended settings on 2-vCPU workers (`n2-highmem-2`): `--local-workers 1 --partitions-per-task 2` (2 concurrent streams per node matching 2 vCPUs without oversubscription).
 
+`--partitions-per-task` defaults to 2 and must be at least 2 when several workers are given: `datafusion-distributed` only sends work over the network for plans with more than one partition, so `annotate` rejects a value of 1 instead of running everything on the coordinator. With a single worker the plan also runs on the coordinator, and a warning is logged.
+
 ```bash
 W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http://10.186.0.10:9001"
 
