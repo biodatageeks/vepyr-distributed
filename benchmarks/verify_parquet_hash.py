@@ -13,6 +13,7 @@ import json
 import sys
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 ENTITY_SORT_KEYS = {
@@ -25,6 +26,31 @@ ENTITY_SORT_KEYS = {
     "motif": (["chrom", "start"], ["chrom", "start", "end"]),
     "variation": (["tier", "start"], None),
 }
+
+
+def canonicalize_array(arr: pa.Array) -> pa.Array:
+    """Zero out undefined primitive values behind null bitmap slots so IPC
+    serialization is deterministic and invariant to Parquet decoder buffer reuse."""
+    t = arr.type
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        child = canonicalize_array(arr.values)
+        if pa.types.is_large_list(t):
+            return pa.LargeListArray.from_arrays(arr.offsets, child, mask=arr.is_null())
+        return pa.ListArray.from_arrays(arr.offsets, child, mask=arr.is_null())
+    if (pa.types.is_floating(t) or pa.types.is_integer(t)) and arr.null_count > 0:
+        filled = pc.fill_null(arr, pa.scalar(0, type=t))
+        orig_bufs = arr.buffers()
+        filled_bufs = filled.buffers()
+        # Preserve original validity bitmap (normalized to zero offset if sliced)
+        validity = (
+            pa.concat_arrays([pa.array([], type=pa.bool_()), arr.is_valid()]).buffers()[1]
+            if arr.offset != 0
+            else orig_bufs[0]
+        )
+        return pa.Array.from_buffers(
+            t, len(arr), [validity, filled_bufs[1]], null_count=arr.null_count, offset=0
+        )
+    return arr
 
 
 def hash_parquet_content(path: str, entity: str) -> dict:
@@ -79,9 +105,12 @@ def hash_parquet_content(path: str, entity: str) -> dict:
         pending_rows = 0
 
         def flush_batch(batch: pa.RecordBatch) -> None:
+            clean = pa.RecordBatch.from_arrays(
+                [canonicalize_array(c) for c in batch.columns], schema=batch.schema
+            )
             sink = pa.BufferOutputStream()
-            with pa.ipc.new_stream(sink, batch.schema) as writer:
-                writer.write_batch(batch)
+            with pa.ipc.new_stream(sink, clean.schema) as writer:
+                writer.write_batch(clean)
             h.update(sink.getvalue().to_pybytes())
 
         for batch in pf.iter_batches(batch_size=chunk_rows):

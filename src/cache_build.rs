@@ -589,15 +589,18 @@ fn update_manifest_atomic(
     Ok(())
 }
 
-fn max_af_from_pairs(raw: &str) -> f64 {
-    let mut best = 0.0f64;
-    for item in raw.split('&') {
-        let val_str = item.rsplit(':').next().unwrap_or(item);
-        if let Ok(v) = val_str.parse::<f64>()
-            && v.is_finite()
-        {
-            best = best.max(v);
-        }
-    }
-    best
+/// Mirror upstream `datafusion_bio_function_vep::cache_common::max_af_from_pairs`:
+/// Ensembl variation AF strings (`AF`, `gnomADg`, `gnomADe`) are comma-separated
+/// `allele:freq` pairs (e.g. `A:0.45,G:0.001`).
+pub(crate) fn max_af_from_pairs(raw: &str) -> f64 {
+    raw.split(',')
+        .filter_map(|item| {
+            let val_str = item
+                .rsplit_once(':')
+                .map(|(_, freq)| freq)
+                .unwrap_or(item)
+                .trim();
+            val_str.parse::<f64>().ok().filter(|v| v.is_finite())
+        })
+        .fold(0.0f64, f64::max)
 }

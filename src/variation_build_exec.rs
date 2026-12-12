@@ -569,6 +569,36 @@ pub fn variation_projected_schema(source_schema: &Schema, source_type: &str) -> 
 }
 
 /// Split a single source variation batch into `(warm_batch, cold_batch)` in ONE pass.
+/// Check whether `pos` is in strictly-increasing `warm_starts`, maintaining a
+/// persistent cursor across batches. Jumps via `partition_point` on the first
+/// row (or out-of-order rows) and uses exponential gallop + `partition_point`
+/// for monotone forward steps.
+pub(crate) fn warm_cursor_contains(
+    warm_starts: &[i64],
+    pos: i64,
+    cursor: &mut usize,
+    prev_pos: &mut Option<i64>,
+) -> bool {
+    if warm_starts.is_empty() {
+        return false;
+    }
+    if prev_pos.is_none_or(|p| pos < p) {
+        *cursor = warm_starts.partition_point(|&w| w < pos);
+    } else if *cursor < warm_starts.len() && warm_starts[*cursor] < pos {
+        let mut step = 1usize;
+        let mut lo = *cursor + 1;
+        let mut hi = (lo + step).min(warm_starts.len());
+        while hi < warm_starts.len() && warm_starts[hi] < pos {
+            lo = hi + 1;
+            step = step.saturating_mul(2);
+            hi = lo.saturating_add(step).min(warm_starts.len());
+        }
+        *cursor = lo + warm_starts[lo..hi].partition_point(|&w| w < pos);
+    }
+    *prev_pos = Some(pos);
+    *cursor < warm_starts.len() && warm_starts[*cursor] == pos
+}
+
 fn split_variation_tiers_single_pass(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
@@ -623,30 +653,8 @@ fn split_variation_tiers_single_pass(
     let mut cold_count = 0usize;
 
     for row in 0..n {
-        let is_warm = if start.is_null(row) || warm_starts.is_empty() {
-            false
-        } else {
-            let pos = start.value(row);
-            if prev_pos.is_none_or(|p| pos < p) {
-                // First row of the partition (may start deep inside the chromosome)
-                // or out-of-order row: jump directly via binary search.
-                *cursor = warm_starts.partition_point(|&w| w < pos);
-            } else if *cursor < warm_starts.len() && warm_starts[*cursor] < pos {
-                // Monotone forward advance using exponential gallop + binary search
-                // (O(1) for adjacent positions, O(log gap) across sparse regions).
-                let mut step = 1usize;
-                let mut lo = *cursor + 1;
-                let mut hi = (lo + step).min(warm_starts.len());
-                while hi < warm_starts.len() && warm_starts[hi] < pos {
-                    lo = hi + 1;
-                    step = step.saturating_mul(2);
-                    hi = lo.saturating_add(step).min(warm_starts.len());
-                }
-                *cursor = lo + warm_starts[lo..hi].partition_point(|&w| w < pos);
-            }
-            *prev_pos = Some(pos);
-            *cursor < warm_starts.len() && warm_starts[*cursor] == pos
-        };
+        let is_warm = !start.is_null(row)
+            && warm_cursor_contains(warm_starts, start.value(row), cursor, prev_pos);
         if is_warm {
             tier_values.push(0i8);
             warm_mask.push(true);

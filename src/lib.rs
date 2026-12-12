@@ -732,4 +732,53 @@ mod tests {
                 .contains("Out-of-order or missing variation chunk")
         );
     }
+
+    #[test]
+    fn max_af_from_pairs_parses_comma_separated_multi_allelic() {
+        use crate::cache_build::max_af_from_pairs;
+
+        assert!((max_af_from_pairs("A:0.45,G:0.001") - 0.45).abs() < 1e-12);
+        assert!((max_af_from_pairs("A:0.001, G:0.025, T:0.003") - 0.025).abs() < 1e-12);
+        assert!((max_af_from_pairs("0.12") - 0.12).abs() < 1e-12);
+        assert_eq!(max_af_from_pairs("A:NaN,G:inf"), 0.0);
+        assert_eq!(max_af_from_pairs(""), 0.0);
+    }
+
+    #[test]
+    fn warm_cursor_matches_binary_search_across_batches_gaps_and_out_of_order() {
+        use crate::variation_build_exec::warm_cursor_contains;
+
+        // Strictly increasing warm set with both dense clusters and huge centromere-like gaps
+        let mut warm: Vec<i64> = Vec::new();
+        for i in 0..500 {
+            warm.push(100 + i * 2);
+        }
+        for i in 0..500 {
+            warm.push(10_000_000 + i * 3);
+        }
+        warm.push(50_000_000);
+
+        // Deterministic sequence covering: deep start, adjacent hits/misses, duplicates,
+        // huge forward jumps, out-of-order regressions, and past-the-end positions.
+        let batches: Vec<Vec<i64>> = vec![
+            vec![10_000_000, 10_000_001, 10_000_003, 10_000_003, 10_000_150],
+            vec![10_001_497, 50_000_000, 50_000_001, 99, 100, 102, 500],
+            vec![1098, 1099, 1100, 10_000_000, 50_000_000, 100, 10_000_006],
+        ];
+
+        let mut cursor = 0usize;
+        let mut prev_pos: Option<i64> = None;
+        for batch in &batches {
+            for &pos in batch {
+                let got = warm_cursor_contains(&warm, pos, &mut cursor, &mut prev_pos);
+                let expected = warm.binary_search(&pos).is_ok();
+                assert_eq!(got, expected, "mismatch at pos={pos}");
+            }
+        }
+
+        // Empty warm set
+        let mut c2 = 0usize;
+        let mut p2 = None;
+        assert!(!warm_cursor_contains(&[], 123, &mut c2, &mut p2));
+    }
 }
