@@ -135,9 +135,9 @@ pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<Vec<i64>> {
     for (idx, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
         let delta = i64::from_le_bytes(*chunk);
         let next = cur.wrapping_add(delta);
-        if idx > 0 && next < cur {
+        if idx > 0 && next <= cur {
             return Err(DataFusionError::Execution(
-                "Corrupt warm_starts payload: positions are not sorted".into(),
+                "Corrupt warm_starts payload: positions are not strictly increasing".into(),
             ));
         }
         cur = next;
@@ -309,14 +309,21 @@ impl ExecutionPlan for VepVariationBuildExec {
 
             let mut warm_writer: Option<VariationParquetShardWriter> = None;
             let mut cold_writer: Option<VariationParquetShardWriter> = None;
+            let mut warm_cursor = 0usize;
+            let mut last_pos: Option<i64> = None;
 
             while let Some(batch_res) = batch_rx.blocking_recv() {
                 let batch = batch_res?;
                 if batch.num_rows() == 0 {
                     continue;
                 }
-                let (warm_opt, cold_opt) =
-                    split_variation_tiers_single_pass(&batch, &target_proj_schema, &warm_starts)?;
+                let (warm_opt, cold_opt) = split_variation_tiers_single_pass(
+                    &batch,
+                    &target_proj_schema,
+                    &warm_starts,
+                    &mut warm_cursor,
+                    &mut last_pos,
+                )?;
 
                 if let Some(sub) = warm_opt
                     && sub.num_rows() > 0
@@ -566,6 +573,8 @@ fn split_variation_tiers_single_pass(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
     warm_starts: &[i64],
+    cursor: &mut usize,
+    prev_pos: &mut Option<i64>,
 ) -> Result<(Option<RecordBatch>, Option<RecordBatch>)> {
     let schema = batch.schema();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
@@ -613,22 +622,30 @@ fn split_variation_tiers_single_pass(
     let mut warm_count = 0usize;
     let mut cold_count = 0usize;
 
-    let mut cursor = 0usize;
-    let mut prev_pos: Option<i64> = None;
     for row in 0..n {
         let is_warm = if start.is_null(row) || warm_starts.is_empty() {
             false
         } else {
             let pos = start.value(row);
-            if prev_pos.is_some_and(|p| pos < p) {
-                cursor = warm_starts.partition_point(|&w| w < pos);
-            } else {
-                while cursor < warm_starts.len() && warm_starts[cursor] < pos {
-                    cursor += 1;
+            if prev_pos.is_none_or(|p| pos < p) {
+                // First row of the partition (may start deep inside the chromosome)
+                // or out-of-order row: jump directly via binary search.
+                *cursor = warm_starts.partition_point(|&w| w < pos);
+            } else if *cursor < warm_starts.len() && warm_starts[*cursor] < pos {
+                // Monotone forward advance using exponential gallop + binary search
+                // (O(1) for adjacent positions, O(log gap) across sparse regions).
+                let mut step = 1usize;
+                let mut lo = *cursor + 1;
+                let mut hi = (lo + step).min(warm_starts.len());
+                while hi < warm_starts.len() && warm_starts[hi] < pos {
+                    lo = hi + 1;
+                    step = step.saturating_mul(2);
+                    hi = lo.saturating_add(step).min(warm_starts.len());
                 }
+                *cursor = lo + warm_starts[lo..hi].partition_point(|&w| w < pos);
             }
-            prev_pos = Some(pos);
-            cursor < warm_starts.len() && warm_starts[cursor] == pos
+            *prev_pos = Some(pos);
+            *cursor < warm_starts.len() && warm_starts[*cursor] == pos
         };
         if is_warm {
             tier_values.push(0i8);

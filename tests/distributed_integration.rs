@@ -727,6 +727,91 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         }
     }
 
+    // 3. Also run full 2-worker E2E annotation on the multi-block BGZF VCF
+    //    (4,000 variants split into >1 balanced intra-chromosome partitions,
+    //    local_workers = 2) and verify bit-exact SHA-256 match against single-node.
+    let single_multi_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    register_vep_functions(&single_multi_ctx);
+    let multi_provider = VcfTableProvider::new(
+        multi_vcf.to_str().unwrap().to_string(),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap()
+    .with_record_layout()
+    .unwrap();
+    single_multi_ctx
+        .register_table("vcf_multi", Arc::new(multi_provider))
+        .unwrap();
+    let single_multi_batches = single_multi_ctx
+        .sql(&format!(
+            "SELECT chrom, start, \"end\", id, ref, alt, qual, filter, \
+             \"_vcf_raw_info\", \"_vcf_info_keys\", \"_vcf_format_keys\", \"CSQ\" \
+             FROM annotate_vep('vcf_multi', '{escaped_cache}', 'parquet', '{escaped_opts}')"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut multi_ref_bytes = Vec::new();
+    let mut multi_ref_rows = 0u64;
+    for b in &single_multi_batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
+        multi_ref_rows += b.num_rows() as u64;
+        let lines =
+            batch_to_vcf_lines_for_file_format(b, &["CSQ".to_string()], &[], &[], false, "VCFv4.2")
+                .unwrap();
+        for l in lines {
+            multi_ref_bytes.extend_from_slice(l.line.as_bytes());
+            multi_ref_bytes.push(b'\n');
+        }
+    }
+    assert_eq!(multi_ref_rows, 4000);
+    let multi_ref_sha = hex::encode(Sha256::digest(&multi_ref_bytes));
+
+    let multi_ann_cfg = VepAnnotateConfig {
+        vcf_path: multi_vcf.to_str().unwrap().to_string(),
+        cache_dir: cache_dir.to_str().unwrap().to_string(),
+        fasta_path: None,
+        options_json: options_json.clone(),
+        local_workers: 2,
+        desired_tasks: 2,
+        partitions_per_task: 2,
+    };
+    let multi_ctx = build_coordinator_context(&workers, 2).unwrap();
+    multi_ctx
+        .register_table(
+            "vep_multi_dist",
+            Arc::new(VepAnnotateTableProvider::new(multi_ann_cfg, multi_specs)),
+        )
+        .unwrap();
+    let multi_plan = multi_ctx
+        .sql("SELECT * FROM vep_multi_dist")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let multi_stream =
+        datafusion::physical_plan::execute_stream(multi_plan, multi_ctx.task_ctx()).unwrap();
+    let mut multi_dist_bytes = Vec::new();
+    let multi_stats = stream_vcf_chunks_to_writer(multi_stream, &mut multi_dist_bytes, false)
+        .await
+        .unwrap();
+    assert_eq!(multi_stats.total_rows, multi_ref_rows);
+    assert_eq!(
+        multi_stats.body_sha256.as_deref(),
+        Some(multi_ref_sha.as_str()),
+        "multi-block BGZF 2-worker annotation (4,000 variants, local_workers=2) must match single-node SHA-256 bit-for-bit"
+    );
+    assert_eq!(multi_dist_bytes, multi_ref_bytes);
+
     h1.abort();
     h2.abort();
 }
