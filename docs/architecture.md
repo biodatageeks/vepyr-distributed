@@ -6,8 +6,14 @@
 
 1. **Zero forks of upstream crates**: Directly consumes `datafusion-bio-functions` (`v0.27.1`) and `datafusion-bio-formats` (`v1.17.0`), matching `datafusion-distributed v5.0.0`'s exact dependency stack (`datafusion 55.2`, `arrow 59`, `parquet 59`, `tonic 0.14`).
 2. **Intra-chromosome horizontal scaling**: Generalizes VEPYR's existing byte-balanced intra-chromosome partitioners across cluster nodes so that even a single large chromosome (`chr1`) scales horizontally across $M$ machines.
-3. **Constant coordinator memory ($O(1)$ RAM)**: Streams Arrow Flight frames to disk-backed per-partition spools so a lightweight coordinator node (e.g., 2 GiB RAM) can orchestrate full 30 GB whole-genome VCF outputs and 2.5 GB single-chromosome `variation` Parquet shards.
-4. **Bit-exact determinism**: Output VCF lines and built Parquet shards are invariant to worker count $M$ and partition count $P$, preserving 100% SHA-256 parity with Ensembl VEP 116.
+3. **Bounded coordinator memory**:
+   - **Distributed annotation (`annotate`)** and **`variation` Phase 2 splicing** stream Arrow Flight frames directly to per-partition spool files under `std::env::temp_dir()` (set `TMPDIR` to a disk-backed volume if `/tmp` is `tmpfs`), keeping coordinator RAM bounded even for 30 GB whole-genome VCF outputs and 2.5 GB `variation` Parquet shards.
+   - **Non-transcript context entities** (`exon`, `regulatory`, `motif`, `translation`) stream sorted batches directly into `ContextParquetShardWriter` without buffering the whole chromosome in RAM.
+   - **Exceptions by design**: `variation` Phase 1 collects the deduplicated `warm_starts` position set (`BTreeSet<i64>`) on the coordinator before broadcasting it, and `transcript` buffers sorted single-chromosome batches on the coordinator to assign deterministic `transcript_uid` values across all sorted `stable_id`s.
+4. **Deterministic outputs & parity**:
+   - **Annotation VCF output** is bit-exact (identical uncompressed VCF body SHA-256) across worker counts $M$ and partition counts $P$, matching single-node VEPYR and Ensembl VEP 116.
+   - **Context cache shards** (`transcript`, `exon`, `regulatory`, `motif`) preserve upstream `build_export_query` sort order (`ORDER BY`) and use upstream `ContextParquetShardWriter` (dictionary-enabled, zstd(3), 50k row groups), matching single-node schema, metadata, row ordering, and content.
+   - **`variation` cache shards** preserve exact `(tier, start)` ordering, `VariationParquetShardWriter` layout, and logical row content across $M$ and $P$ (while exact Parquet byte size varies slightly with $P$ due to per-partition row-group boundaries), yielding bit-exact SHA-256 VCF output during end-to-end annotation.
 
 ---
 
@@ -33,7 +39,7 @@ On the coordinator (`src/lib.rs`), `SessionStateBuilder` registers:
 
 ```text
 ┌───── DistributedExec (Coordinator)
-│ CoalescePartitionsExec               ──► O(1) RAM per-partition spool + RFC 8878 .vcf.zst concat
+│ CoalescePartitionsExec               ──► Disk-backed per-partition spool + RFC 8878 .vcf.zst concat
 │   [Stage 1] => NetworkCoalesceExec   ──► Arrow Flight gRPC (zstd level 1, ~24x wire compression)
 └──────────────────────────────────────────────────
   ┌───── Stage 1 ── tasks=M, partitions=M*k (vepyr_worker nodes)
@@ -44,12 +50,13 @@ On the coordinator (`src/lib.rs`), `SessionStateBuilder` registers:
 ```
 
 ### Partitioning (`src/partitioner.rs`)
-- Calls `datafusion_bio_format_vcf::storage::estimate_sizes_from_tbi` and `datafusion_bio_format_core::partition_balancer::balance_partitions` on the input `.vcf.gz` + `.tbi`.
+- Calls `datafusion_bio_format_vcf::storage::estimate_sizes_from_tbi` and `datafusion_bio_format_core::partition_balancer::balance_partitions` on the input `.vcf.gz` + `.tbi`, preserving tabix index contig order (matching VCF record order and `VcfTableProvider`).
 - Produces $P$ globally ordered `BalancedPartitionSpec` intervals (`partition_idx = 0..P-1`) with balanced compressed BGZF byte estimates.
 - `vep_annotate_scale_up_leaf_node_handler` distributes specs across $M$ tasks via LPT on `estimated_bytes`, then re-sorts within each task by `partition_idx` to maximize Parquet cache locality.
 
 ### Zero-Recompression RFC 8878 `.vcf.zst` Assembly (`src/annotate_exec.rs`)
-- Each worker compresses formatted VCF body chunks into standalone RFC 8878 `zstd` level 1 frames (`~24×` smaller than uncompressed VCF: 29.4 GB → 1.20 GiB for HG002).
+- Each worker streams formatted VCF body chunks via `RecordBatchReceiverStreamBuilder` as each partition completes, compressed into standalone RFC 8878 `zstd` level 1 frames (`~24×` smaller than uncompressed VCF: 29.4 GB → 1.20 GiB for HG002).
+- The coordinator validates strictly monotonic `chunk_seq` per `partition_idx`, writes output to an atomic sibling temporary file, and persists via `rename` on completion (refusing to clobber existing outputs unless `--overwrite` is passed).
 - When `--out` ends with `.zst`, the coordinator writes the VCF header as one compressed frame and concatenates per-partition spool files directly via `std::io::copy` — **zero decompression and zero recompression** on the coordinator.
 - When `--out` ends with `.vcf`, the coordinator decompresses frames on the fly, writes uncompressed VCF, and reports the canonical uncompressed `body_sha256`.
 
@@ -58,18 +65,19 @@ On the coordinator (`src/lib.rs`), `SessionStateBuilder` registers:
 ## 2. Distributed Cache Construction (`EnsemblCacheScanExec` & `VepVariationBuildExec`)
 
 ### Path A: Context Entities (`transcript`, `exon`, `regulatory`, `motif`, `translation`)
-Ensembl stores context entities as 1 Mb Perl Storable region files per chromosome. Transcripts spanning 1 Mb boundaries appear in multiple region files and require deterministic deduplication.
+Ensembl stores context entities as 1 Mb Perl Storable region files per chromosome. Transcripts and exons spanning 1 Mb boundaries appear in multiple region files and require deterministic deduplication and upstream sort ordering.
 
 ```text
-┌───── DistributedExec (Coordinator: transcript_uid + Parquet write)
-│ CoalescePartitionsExec
+┌───── DistributedExec (Coordinator: ContextParquetShardWriter + atomic rename)
+│ SortPreservingMergeExec              ──► Preserves upstream build_export_query ORDER BY
 │   [Stage 2] => NetworkCoalesceExec
 └──────────────────────────────────────────────────
   ┌───── Stage 2 ── tasks=M, partitions=k (vepyr_worker nodes)
-  │ FilterExec (row_number = 1)
-  │   BoundedWindowAggExec(PARTITION BY chrom, stable_id ORDER BY ...)
-  │     SortExec
-  │       [Stage 1] => NetworkShuffleExec
+  │ SortExec (chrom, start  OR  transcript_id, start)
+  │   FilterExec (row_number = 1)
+  │     BoundedWindowAggExec(PARTITION BY chrom, stable_id ORDER BY ...)
+  │       SortExec
+  │         [Stage 1] => NetworkShuffleExec
   └──────────────────────────────────────────────────
     ┌───── Stage 1 ── tasks=M, partitions=M*k (vepyr_worker nodes)
     │ RepartitionExec(Hash([chrom, stable_id]))
@@ -77,12 +85,18 @@ Ensembl stores context entities as 1 Mb Perl Storable region files per chromosom
     └──────────────────────────────────────────────────
 ```
 
-`vepyr-distributed` runs the unmodified `build_export_query()` SQL from `datafusion-bio-format-ensembl-cache`, letting `datafusion-distributed` automatically plan the multi-stage `NetworkShuffleExec` hash deduplication across all $M$ workers.
+`vepyr-distributed` runs the unmodified `build_export_query()` SQL from `datafusion-bio-format-ensembl-cache` and drops build-only columns via `DataFrame::select_columns` (mirroring upstream `plan_export_query`), preserving the query's `ORDER BY` through `SortPreservingMergeExec` while `datafusion-distributed` plans multi-stage `NetworkShuffleExec` hash deduplication across all $M$ workers. Output shards are written using upstream `ContextParquetShardWriter` with dynamically detected `bio.vep.cache_version` metadata.
 
 ### Path B: Variation Entity (`variation`)
 Ensembl VEP 110+ tabix caches store an entire chromosome's variants in a single BGZF-compressed `all_vars.gz` file (e.g., 144.86M rows for `chr1`).
 
 #### Key Design Decisions
-1. **Unwrapping `SortPreservingMergeExec`**: When `preserve_sort_order=true`, `EnsemblCacheTableProvider::scan` wraps multi-partition `EnsemblCacheExec` in a 1-partition `SortPreservingMergeExec`. Both `EnsemblCacheScanExec` and `VepVariationBuildExec` explicitly unwrap that local wrapper so each remote worker task executes only its own disjoint BGZF byte-range partitions (`global_part = task_index * partitions_per_task + partition`).
-2. **Avoiding `SortPreservingMergeExec` over `NetworkCoalesceExec` Deadlocks**: Pulling partitioned streams through `SortPreservingMergeExec` above multiplexed Arrow Flight streams stalls non-head partitions and triggers HTTP/2 backpressure deadlocks. Instead, `VepVariationBuildExec` streams under `CoalescePartitionsExec -> NetworkCoalesceExec` (concurrent drain of all partitions) and orders row groups deterministically by `(tier, part_idx)` at assembly time.
-3. **Eliminating Coordinator Parquet Compression Bottleneck**: Writing `VariationParquetShardWriter` (`zstd(3)`, 4 KiB pages, page-level `ColumnIndex`/`OffsetIndex`) single-threaded on the coordinator creates an Amdahl bottleneck (~80% of runtime). Instead, each worker runs `encode_variation_batch` and `VariationParquetShardWriter` locally across its BGZF slices in a **single pass** (producing separate `tier=0` warm and `tier=1` cold Parquet shards), streams the pre-compressed Parquet bytes in 4 MiB chunks over Arrow Flight, and the coordinator splices all row groups into `<chrom>.parquet` via `parquet::file::writer::SerializedRowGroupWriter::append_column` — **zero decompression, zero recompression, and automatic `ColumnIndex`/`OffsetIndex` offset remapping** for VEPYR's `PageDir`.
+1. **Unwrapping `SortPreservingMergeExec`**: When `preserve_sort_order=true`, `EnsemblCacheTableProvider::scan` wraps multi-partition `EnsemblCacheExec` in a 1-partition `SortPreservingMergeExec`. Both `EnsemblCacheScanExec` and `VepVariationBuildExec` explicitly unwrap that local wrapper so each remote worker task executes only its own disjoint BGZF byte-range partitions (`global_part = task_index * partitions_per_task + partition`), failing explicitly if `actual_parts > total_partitions`.
+2. **Avoiding `SortPreservingMergeExec` over `NetworkCoalesceExec` on Multi-GB Streams**: Streaming 145M variation rows through `SortPreservingMergeExec` above multiplexed Arrow Flight streams stalls non-head partitions and adds coordinator compression overhead. Instead, `VepVariationBuildExec` streams pre-compressed Parquet shards under `CoalescePartitionsExec -> NetworkCoalesceExec` (concurrent drain of all partitions) and orders row groups deterministically by `(tier, part_idx)` at assembly time.
+3. **Eliminating Coordinator Parquet Compression Bottleneck**: Writing `VariationParquetShardWriter` (`zstd(3)`, 4 KiB pages, page-level `ColumnIndex`/`OffsetIndex`) single-threaded on the coordinator creates an Amdahl bottleneck (~80% of runtime). Instead, each worker runs BGZF scanning asynchronously while offloading `encode_variation_batch` + `VariationParquetShardWriter` to Tokio's blocking thread pool via `RecordBatchReceiverStreamBuilder::spawn_blocking` (propagating panics and aborting cleanly on cancellation), streams the pre-compressed Parquet bytes in 4 MiB chunks over Arrow Flight, and the coordinator validates monotonic `seq` + row counts and splices all row groups into `<chrom>.parquet` via `parquet::file::writer::SerializedRowGroupWriter::append_column` — **zero decompression, zero recompression, and automatic `ColumnIndex`/`OffsetIndex` offset remapping** for VEPYR's `PageDir`.
+
+---
+
+## Security Model
+
+`vepyr_worker` executes Arrow Flight gRPC plans without built-in TLS or authentication and accepts file paths specified by the coordinator. Accordingly, `vepyr_worker` binds to **`127.0.0.1:9001` by default**. Multi-node deployments passing `--listen 0.0.0.0:9001` (or a private interface IP) **must** run inside an isolated private VPC protected by host/network firewall rules restricting port `9001` strictly to the coordinator.

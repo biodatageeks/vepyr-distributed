@@ -48,7 +48,8 @@ run_annotate_rep() {
       $chrom_flag \
       --partitions $parts \
       --local-workers 1 \
-      --partitions-per-task 2)
+      --partitions-per-task 2 \
+      --overwrite)
     SHA=\$(zstdcat '$out_file' | grep -v '^#' | sha256sum | awk '{print \$1}')
     rm -f '$out_file'
     python3 -c '
@@ -87,16 +88,23 @@ run_cache_rep() {
       --entity '$entity' \
       --source-type merged \
       --chrom '$chrom' \
-      --partitions-per-task 2)
+      --partitions-per-task 2 \
+      --overwrite)
+    SHARD=\$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])[\"output_path\"])' \"\$JSON\")
+    HASH_JSON=\$(python3 /data/bin/verify_parquet_hash.py \"\$SHARD\" '$entity')
     rm -rf '$out_dir'
     python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
+h = json.loads(sys.argv[5])
 d[\"bench_tag\"] = sys.argv[2]
 d[\"M\"] = int(sys.argv[3])
 d[\"rep\"] = int(sys.argv[4])
+d[\"verified_content_sha256\"] = h[\"content_sha256\"]
+d[\"verified_is_sorted\"] = h[\"is_sorted\"]
+d[\"verified_row_groups\"] = h[\"row_groups\"]
 print(\"RESULT_JSON:\" + json.dumps(d))
-' \"\$JSON\" '$tag' '$M' '$rep'
+' \"\$JSON\" '$tag' '$M' '$rep' \"\$HASH_JSON\"
   ")
   local line
   line=$(echo "$raw" | grep '^RESULT_JSON:' | tail -n 1 | sed 's/^RESULT_JSON://')

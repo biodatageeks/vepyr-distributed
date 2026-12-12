@@ -21,7 +21,7 @@ It is the distributed companion to [vepyr](https://github.com/biodatageeks/vepyr
 | **[vepyr_worker](src/bin/vepyr_worker.rs)** | Stateless Arrow Flight gRPC worker daemon executing remote DataFusion stages decoded via `VepDistributedCodec` | ✅ |
 | **[vepyr_coord](src/bin/vepyr_coord.rs)** | Coordinator CLI (`annotate`, `build-cache`) wiring `datafusion-distributed` planner hooks and deterministic assembly | ✅ |
 | **[partitioner](src/partitioner.rs)** | Tabix-based intra-chromosome byte-balanced partitioning reusing `estimate_sizes_from_tbi` and `balance_partitions` | ✅ |
-| **[annotate_exec](src/annotate_exec.rs)** | `VepAnnotateExec` leaf operator (`annotate_vep(regions)`), zstd wire framing, O(1) RAM coordinator spooler, RFC 8878 `.vcf.zst` passthrough | ✅ |
+| **[annotate_exec](src/annotate_exec.rs)** | `VepAnnotateExec` leaf operator (`annotate_vep(regions)`), zstd wire framing, disk-backed coordinator spooler, RFC 8878 `.vcf.zst` passthrough | ✅ |
 | **[cache_scan_exec](src/cache_scan_exec.rs)** | `EnsemblCacheScanExec` leaf operator fanning out Storable 1 Mb files and unwrapped BGZF ranges for distributed SQL | ✅ |
 | **[variation_build_exec](src/variation_build_exec.rs)** | Single-pass `VepVariationBuildExec` with worker-side `zstd(3)` + `PageIndex` Parquet encoding and coordinator zero-recompression row-group splicing (`append_column`) | ✅ |
 | **[codec](src/codec.rs)** | `VepDistributedCodec` (`PhysicalExtensionCodec`) serializing VEPYR leaf plans in a Prost envelope over Arrow Flight | ✅ |
@@ -41,16 +41,16 @@ It is the distributed companion to [vepyr](https://github.com/biodatageeks/vepyr
 - **Intra-Chromosome Balanced Partitioning**: Splits any indexed VCF — including a single large chromosome like `chr1` or a full human genome `chr1–22` — into byte-balanced 1-based closed genomic intervals using `datafusion-bio-formats`'s `.tbi` estimator and `balance_partitions`
 - **No Scatter / Gather Bottleneck**: Eliminates external `bcftools` splitting and merging; workers read only their assigned intervals directly through `annotate_vep()` with `"regions"` row gating
 - **~24× Wire Compression**: Workers format VCF body lines and emit independent RFC 8878 `zstd` frames (29.4 GB HG002 genome → 1.20 GiB over Arrow Flight)
-- **Zero-Recompression Assembly & Constant Coordinator Memory**: Coordinator spools frames in O(1) RAM (`< 200 MiB`) and concatenates `.vcf.zst` frames directly without decompressing or recompressing
+- **Zero-Recompression Assembly & Bounded Coordinator Memory**: Coordinator spools frames to disk-backed per-partition files (set `TMPDIR` to disk if `/tmp` is `tmpfs`), verifies chunk sequence order, writes atomically via rename, and concatenates `.vcf.zst` frames directly without decompressing or recompressing
 - **Bit-Exact Determinism**: Deterministic `partition_idx` ordering produces identical SHA-256 VCF body digests across $M \in \{1, 2, 4\}$ nodes and matches Ensembl VEP 116 bit-for-bit
 
 ### Distributed Ensembl Cache Construction (`build-cache`)
 
-- **Context Entities (`transcript`, `exon`, `regulatory`, `motif`, `translation`)**: Runs unmodified `build_export_query()` SQL over `datafusion-distributed` with multi-stage `NetworkShuffleExec` hash deduplication (`row_number() PARTITION BY chrom, stable_id`) and deterministic `transcript_uid` assignment
+- **Context Entities (`transcript`, `exon`, `regulatory`, `motif`, `translation`)**: Runs unmodified `build_export_query()` SQL over `datafusion-distributed` with multi-stage `NetworkShuffleExec` hash deduplication (`row_number() PARTITION BY chrom, stable_id`), preserves upstream `ORDER BY` via `DataFrame::select_columns` + `SortPreservingMergeExec`, detects `cache_version` dynamically from raw cache metadata, and writes shards via upstream `ContextParquetShardWriter`
 - **Variation Entity (`variation`)**: Two-stage distributed pipeline over BGZF byte-range partitions of `all_vars.gz` (unwrapping `EnsemblCacheTableProvider`'s local `SortPreservingMergeExec` so all workers scan disjoint BGZF slices):
   - **Stage 1**: Distributed warm-tier frequency discovery (`AF >= 0.01`, ±1 bp radius) with delta+zstd broadcast
-  - **Stage 2**: Single-pass worker-side `encode_variation_batch` + `VariationParquetShardWriter` (`zstd(3)`, 4 KiB pages, `ColumnIndex`/`OffsetIndex`), followed by **zero-recompression Parquet row-group splicing** on the coordinator via `SerializedRowGroupWriter::append_column`
-- **Full `PageDir` Compatibility**: Automatically remaps `ColumnIndex` and `OffsetIndex` byte offsets during splicing; annotating on distributed-built `transcript` + `variation` shards yields 100% bit-exact SHA-256 parity with VEP 116
+  - **Stage 2**: Single-pass worker-side `encode_variation_batch` + `VariationParquetShardWriter` (`zstd(3)`, 4 KiB pages, `ColumnIndex`/`OffsetIndex`) offloaded to blocking threads via `RecordBatchReceiverStreamBuilder`, followed by **zero-recompression Parquet row-group splicing** on the coordinator via `SerializedRowGroupWriter::append_column`
+- **Full `PageDir` Compatibility**: Automatically remaps `ColumnIndex` and `OffsetIndex` byte offsets during splicing; preserves logical row content and `(tier, start)` ordering (while exact Parquet byte size varies slightly with $P$ due to row-group boundaries), yielding 100% bit-exact SHA-256 parity with VEP 116 during annotation
 
 ## Quick Start
 
@@ -62,10 +62,10 @@ cargo build --release --bins
 
 ### 2. Start `vepyr_worker` daemons
 
-Run on each worker node (or on separate local ports for local multi-worker testing):
+`vepyr_worker` binds to `127.0.0.1:9001` by default (Arrow Flight gRPC has no built-in TLS/auth). On a private firewalled VPC cluster, pass `--listen 0.0.0.0:9001` (or the private node IP):
 
 ```bash
-./target/release/vepyr_worker --listen 0.0.0.0:9001
+./target/release/vepyr_worker --listen 127.0.0.1:9001
 ```
 
 ### 3. Distributed intra-chromosome annotation
@@ -163,7 +163,7 @@ cargo build --release --bins
 ### Test
 
 ```bash
-cargo test --lib
+cargo test --all-targets
 ```
 
 ### Format

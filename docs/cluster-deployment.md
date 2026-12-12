@@ -28,6 +28,8 @@ Copy `target/release/vepyr_worker` to `/data/bin/vepyr_worker` on all worker nod
 
 ## 2. Start Worker Daemons
 
+> **Security note:** `vepyr_worker` binds to `127.0.0.1:9001` by default because Arrow Flight gRPC runs without built-in TLS or authentication. Only bind to `0.0.0.0:9001` (or the private VPC interface IP) inside an isolated private VPC where firewall rules restrict port `9001` strictly to the coordinator node.
+
 On each worker node (`worker-1..4`):
 
 ```bash
