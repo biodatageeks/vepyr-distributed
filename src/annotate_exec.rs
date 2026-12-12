@@ -719,10 +719,9 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
     writer: &mut W,
     zstd_passthrough: bool,
 ) -> Result<StreamVcfStats> {
-    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::fs::{self, File};
-    use std::io::{BufReader, BufWriter, Read, Write};
+    use std::io::{BufWriter, Write};
     use std::time::Instant;
 
     let t_flight = Instant::now();
@@ -808,59 +807,132 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
     let flight_exec_s = t_flight.elapsed().as_secs_f64();
 
     let t_asm = Instant::now();
-    let mut hasher = Sha256::new();
-    let mut total_uncompressed_bytes: u64 = 0;
-    let mut len_buf = [0u8; 4];
-
-    for pid in ordered_pids {
-        let p = tmp_dir.join(format!("part_{pid:06}.zst"));
-        let mut f = File::open(&p)
-            .map_err(|e| DataFusionError::Execution(format!("Open spool failed: {e}")))?;
-        if zstd_passthrough {
+    let spool_paths: Vec<std::path::PathBuf> = ordered_pids
+        .iter()
+        .map(|pid| tmp_dir.join(format!("part_{pid:06}.zst")))
+        .collect();
+    let (body_bytes, body_sha256) = if zstd_passthrough {
+        for p in &spool_paths {
+            let mut f = File::open(p)
+                .map_err(|e| DataFusionError::Execution(format!("Open spool failed: {e}")))?;
             std::io::copy(&mut f, writer).map_err(|e| {
                 DataFusionError::Execution(format!("Copy zstd spool frame failed: {e}"))
             })?;
-        } else {
-            let mut r = BufReader::with_capacity(1024 * 1024, f);
-            loop {
-                match r.read_exact(&mut len_buf) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => {
-                        return Err(DataFusionError::Execution(format!(
-                            "Read spool len failed: {e}"
-                        )));
-                    }
-                }
-                let len = u32::from_le_bytes(len_buf) as usize;
-                let mut comp = vec![0u8; len];
-                r.read_exact(&mut comp).map_err(|e| {
-                    DataFusionError::Execution(format!("Read spool frame failed: {e}"))
-                })?;
-                let plain = zstd::decode_all(comp.as_slice())
-                    .map_err(|e| DataFusionError::Execution(format!("zstd decode failed: {e}")))?;
-                writer
-                    .write_all(&plain)
-                    .map_err(|e| DataFusionError::Execution(format!("Write VCF failed: {e}")))?;
-                hasher.update(&plain);
-                total_uncompressed_bytes += plain.len() as u64;
-            }
+            let _ = fs::remove_file(p);
         }
-        let _ = fs::remove_file(&p);
-    }
+        (0, None)
+    } else {
+        let (bytes, sha256) = write_plain_body(&spool_paths, writer)?;
+        (bytes, Some(sha256))
+    };
     drop(spool_guard);
     let assemble_s = t_asm.elapsed().as_secs_f64();
 
     Ok(StreamVcfStats {
         total_rows,
-        body_bytes: total_uncompressed_bytes,
+        body_bytes,
         wire_zstd_bytes: total_compressed_bytes,
-        body_sha256: if zstd_passthrough {
-            None
-        } else {
-            Some(hex::encode(hasher.finalize()))
-        },
+        body_sha256,
         flight_exec_s,
         assemble_s,
     })
+}
+
+/// Decompressed chunks each stage of [`write_plain_body`] may have waiting.
+const PLAIN_BODY_QUEUE: usize = 2;
+
+/// Decompress length-prefixed zstd frames from `spool_paths`, in order, into
+/// `writer`. Returns the plain body size and its SHA-256.
+///
+/// Hashing and writing dominate the cost, and both need the body in order, so
+/// decompression, hashing and writing each run on their own thread over the same
+/// ordered chunks. The bounded queues keep only a few chunks in memory.
+fn write_plain_body<W: std::io::Write + ?Sized>(
+    spool_paths: &[std::path::PathBuf],
+    writer: &mut W,
+) -> Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::sync::mpsc::sync_channel;
+
+    std::thread::scope(|scope| {
+        let (hash_tx, hash_rx) = sync_channel::<Arc<Vec<u8>>>(PLAIN_BODY_QUEUE);
+        let (write_tx, write_rx) = sync_channel::<Arc<Vec<u8>>>(PLAIN_BODY_QUEUE);
+
+        let decoder = scope.spawn(move || {
+            for path in spool_paths {
+                let done = decode_spool_file(path, |plain| {
+                    let plain = Arc::new(plain);
+                    // A send fails only when a later stage has already stopped.
+                    hash_tx.send(Arc::clone(&plain)).is_ok() && write_tx.send(plain).is_ok()
+                })?;
+                if !done {
+                    break;
+                }
+                let _ = std::fs::remove_file(path);
+            }
+            Ok::<(), DataFusionError>(())
+        });
+        let hasher = scope.spawn(move || {
+            let mut hasher = Sha256::new();
+            for plain in hash_rx {
+                hasher.update(plain.as_slice());
+            }
+            hex::encode(hasher.finalize())
+        });
+
+        let mut bytes = 0u64;
+        let mut written = Ok(());
+        for plain in &write_rx {
+            written = writer.write_all(&plain);
+            if written.is_err() {
+                break;
+            }
+            bytes += plain.len() as u64;
+        }
+        // Unblock the decoder if writing stopped early.
+        drop(write_rx);
+
+        let decoded = decoder
+            .join()
+            .map_err(|_| DataFusionError::Execution("VCF decoder thread panicked".into()))?;
+        let sha256 = hasher
+            .join()
+            .map_err(|_| DataFusionError::Execution("VCF hasher thread panicked".into()))?;
+        written.map_err(|e| DataFusionError::Execution(format!("Write VCF failed: {e}")))?;
+        decoded?;
+        Ok((bytes, sha256))
+    })
+}
+
+/// Pass each decompressed frame of one spool file to `emit`, in order. Stops and
+/// returns `false` when `emit` does.
+fn decode_spool_file(
+    path: &std::path::Path,
+    mut emit: impl FnMut(Vec<u8>) -> bool,
+) -> Result<bool> {
+    use std::io::Read;
+
+    let f = std::fs::File::open(path)
+        .map_err(|e| DataFusionError::Execution(format!("Open spool failed: {e}")))?;
+    let mut r = std::io::BufReader::with_capacity(1024 * 1024, f);
+    let mut len_buf = [0u8; 4];
+    loop {
+        match r.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
+            Err(e) => {
+                return Err(DataFusionError::Execution(format!(
+                    "Read spool len failed: {e}"
+                )));
+            }
+        }
+        let mut comp = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        r.read_exact(&mut comp)
+            .map_err(|e| DataFusionError::Execution(format!("Read spool frame failed: {e}")))?;
+        let plain = zstd::decode_all(comp.as_slice())
+            .map_err(|e| DataFusionError::Execution(format!("zstd decode failed: {e}")))?;
+        if !emit(plain) {
+            return Ok(false);
+        }
+    }
 }
