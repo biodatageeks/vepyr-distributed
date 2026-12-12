@@ -144,13 +144,13 @@ All scaling benchmarks were repeated **$n = 5$** times (interleaving $M \in \{1,
 |----------|-----:|--------------------:|--------:|--------:|------------------:|--------|
 | `annotate` full genome (`chr1–22`, 32 parts) | 4,096,123 | 896.9 ± 10.2 s | 491.4 s | **255.5 s** | **3.51×** (87.8% eff.) / **3.67×**\* | 15/15 SHA-256 (`5fee6224…`) |
 | `annotate` single chrom (`chr1`, 2/4/8 parts) | 323,430 | 71.3 ± 2.2 s | 40.3 s | **24.7 s** | **2.88×** (72.1% eff.) | 15/15 SHA-256 (`e9703e5e…`) + `--local-workers 2` |
-| `build-cache` `transcript chr1` (`NetworkShuffleExec`) | 83,024 | 52.2 ± 0.1 s | 29.6 s | **16.6 s** | **3.14×** (78.5% eff.) | 15/15 sorted + identical `content_sha256` (`96854f86…`, 19.1 MB) |
-| `build-cache` `exon chr1` (`NetworkShuffleExec`) | 744,856 | 57.1 ± 0.2 s | 30.3 s | **17.3 s** | **3.30×** (82.5% eff.) | 15/15 sorted + bit-exact size (`7.36 MB`) & `content_sha256` (`8739a1fb…`) |
-| `build-cache` `regulatory chr1` (`NetworkShuffleExec`) | 35,930 | 6.57 ± 0.04 s | 3.38 s | **1.77 s** | **3.72×** (93.0% eff.) | 15/15 sorted + exact rows (`0.66 MB`) |
-| `build-cache` `variation chr22` (BGZF + splicing) | 15,148,238 | 87.6 ± 4.0 s | 50.1 s | **29.0 s** | **3.02×** (75.5% eff.) | Bit-exact E2E VEP 116 (`19efe3c7…`) |
+| `build-cache` `transcript chr1` (`NetworkShuffleExec`) | 83,024 | 52.2 ± 0.1 s | 29.6 s | **16.6 s** | **3.14×** (78.5% eff.) | Matches single-node `vepyr 0.11.0` (`96854f86…`, 19.1 MB) |
+| `build-cache` `exon chr1` (`NetworkShuffleExec`) | 744,856 | 57.1 ± 0.2 s | 30.3 s | **17.3 s** | **3.30×** (82.5% eff.) | Matches single-node `vepyr 0.11.0` (`8739a1fb…`, exact `7.36 MB`) |
+| `build-cache` `regulatory chr1` (`NetworkShuffleExec`) | 35,930 | 6.57 ± 0.04 s | 3.38 s | **1.77 s** | **3.72×** (93.0% eff.) | Matches single-node `vepyr 0.11.0` (`05ebe16d…`, 0.66 MB) |
+| `build-cache` `variation chr22` (BGZF + splicing) | 15,148,238 | 87.6 ± 4.0 s | 50.1 s | **29.0 s** | **3.02×** (75.5% eff.) | Matches single-node `vepyr 0.11.0` (`1a7e4932…`) & VEP 116 E2E (`19efe3c7…`) |
 | `build-cache` `variation chr1` (BGZF + splicing) | 144,862,602 | 760.2 ± 20.0 s | 475.8 s | **266.6 s** | **2.85×** (71.3% eff.) | Exact rows + `PageDir` (2.50 GB) |
 
-*\*Compared against the single-node native `vepyr 0.11.0` GCP baseline (`938.6 s`, `workers=2` on `n2-highmem-2`, $n = 5$), `vepyr-distributed` at $M = 4$ achieves **3.67×** speedup (91.9% parallel efficiency). An additional 4-node `annotate chr1` verification with `--local-workers 2` (8 balanced partitions, 323,430 variants) produced the identical SHA-256 digest `e9703e5e71f9e854…` (`27.8 s`). Re-summarize raw measurements anytime with `python3 benchmarks/summarize.py`.*
+*\*Compared against the single-node native `vepyr 0.11.0` GCP baseline (`938.6 s`, `workers=2` on `n2-highmem-2`, $n = 5$), `vepyr-distributed` at $M = 4$ achieves **3.67×** speedup (91.9% parallel efficiency). Direct single-node `vepyr 0.11.0` content-hash parity checks (`matches_single_node: true` for `transcript`, `exon`, `regulatory` `chr1`, `variation chr22`, and 4-node `annotate chr1 --local-workers 2` SHA-256 `e9703e5e…`) are archived in [`benchmarks/gcp_parity_verification.jsonl`](benchmarks/gcp_parity_verification.jsonl). Re-summarize the 105 $n = 5$ runs anytime with `python3 benchmarks/summarize.py`.*
 
 ## Development
 
