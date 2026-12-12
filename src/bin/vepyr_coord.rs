@@ -219,7 +219,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let t_total = Instant::now();
             let num_nodes = workers.len().max(1);
-            let target_parts = partitions.unwrap_or(num_nodes * partitions_per_task.max(1) * 4);
+            let target_parts =
+                partitions.unwrap_or_else(|| (num_nodes * partitions_per_task.max(1) * 4).min(512));
             if target_parts == 0 || target_parts > 512 {
                 return Err(format!(
                     "--partitions must be between 1 and 512 (got {target_parts}) to keep coordinator open file descriptors and spool buffers bounded"

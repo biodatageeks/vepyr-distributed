@@ -81,6 +81,7 @@ pub struct VepAnnotateConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VepAnnotatePayload {
     config: VepAnnotateConfig,
     /// `tasks[task_idx][local_partition]` -> list of balanced partitions handled by that slot.

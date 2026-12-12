@@ -236,7 +236,7 @@ impl ExecutionPlan for EnsemblCacheScanExec {
                 };
                 let actual_parts = inner_plan.properties().partitioning.partition_count();
                 let stride = cfg.total_partitions.max(1);
-                if actual_parts == 1 && stride > 1 {
+                if actual_parts == 1 && stride > 1 && global_part == 0 {
                     log::warn!(
                         "EnsemblCacheScanExec({} {:?}): provider exposed only 1 partition (requested {stride}); execution will not scale across tasks",
                         cfg.entity_kind,

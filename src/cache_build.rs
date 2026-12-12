@@ -437,15 +437,6 @@ pub async fn build_distributed_cache_chrom(
                 if let Some(w) = writer {
                     w.finish()?;
                     tmp_guard.persist(&shard_path)?;
-                } else if shard_path.exists() {
-                    // 0-row rebuild with overwrite=true: remove any prior shard
-                    // atomically only after the distributed scan succeeded.
-                    std::fs::remove_file(&shard_path).map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to remove stale shard '{}' after 0-row rebuild: {e}",
-                            shard_path.display()
-                        ))
-                    })?;
                 }
                 rows_written
             } else {
@@ -482,13 +473,6 @@ pub async fn build_distributed_cache_chrom(
                 if let Some(w) = writer {
                     w.finish()?;
                     tmp_guard.persist(&shard_path)?;
-                } else if shard_path.exists() {
-                    std::fs::remove_file(&shard_path).map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to remove stale shard '{}' after 0-row rebuild: {e}",
-                            shard_path.display()
-                        ))
-                    })?;
                 }
                 rows_written
             }
@@ -496,14 +480,27 @@ pub async fn build_distributed_cache_chrom(
     };
 
     let write_pass_s = write_start.elapsed().as_secs_f64();
-    let file_bytes = std::fs::metadata(&shard_path).map(|m| m.len()).unwrap_or(0);
 
-    // Update entity manifest atomically under an advisory file lock.
-    // Mirror upstream: skip empty contigs (rows == 0) and remove any stale
-    // manifest entry for this chromosome so `chrom_manifest.json` never points
-    // to a non-existent shard.
+    // Update entity manifest atomically under an advisory file lock BEFORE
+    // deleting any stale 0-row shard so `chrom_manifest.json` never points to
+    // a missing file even if the process crashes between the two steps.
     let entry_opt = (rows > 0).then(|| ChromDatasetEntry::new(&manifest_chrom, &file_name, rows));
     update_manifest_atomic(&entity_dir, &manifest_chrom, entry_opt)?;
+
+    if rows == 0 && shard_path.exists() {
+        std::fs::remove_file(&shard_path).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to remove stale shard '{}' after 0-row rebuild: {e}",
+                shard_path.display()
+            ))
+        })?;
+    }
+
+    let file_bytes = if rows > 0 {
+        std::fs::metadata(&shard_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
 
     Ok(DistributedCacheBuildResult {
         entity: entity.to_string(),
@@ -566,12 +563,27 @@ fn update_manifest_atomic(
     let json = serde_json::to_vec_pretty(&entries)
         .map_err(|e| DataFusionError::Execution(format!("Serialize chrom manifest failed: {e}")))?;
     let tmp_guard = TempFileGuard::sibling_of(&manifest_path);
-    std::fs::write(tmp_guard.path(), json).map_err(|e| {
-        DataFusionError::Execution(format!(
-            "Failed to write temporary manifest '{}': {e}",
-            tmp_guard.path().display()
-        ))
-    })?;
+    {
+        use std::io::Write;
+        let mut tmp_file = std::fs::File::create(tmp_guard.path()).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to create temporary manifest '{}': {e}",
+                tmp_guard.path().display()
+            ))
+        })?;
+        tmp_file.write_all(&json).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to write temporary manifest '{}': {e}",
+                tmp_guard.path().display()
+            ))
+        })?;
+        tmp_file.sync_all().map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to sync temporary manifest '{}': {e}",
+                tmp_guard.path().display()
+            ))
+        })?;
+    }
     tmp_guard.persist(&manifest_path)?;
     // `lock_file` unlocks on drop.
     Ok(())

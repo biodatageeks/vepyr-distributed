@@ -116,8 +116,8 @@ pub fn compress_warm_starts(warm: &BTreeSet<i64>) -> Result<Vec<u8>> {
         .map_err(|e| DataFusionError::Execution(format!("zstd compress warm_starts failed: {e}")))
 }
 
-/// Decode delta+zstd warm positions into a compact sorted `Vec<i64>` (8 B/entry
-/// instead of ~24 B/entry for a `HashSet`, queried via `binary_search`).
+/// Decode delta+zstd warm positions into a compact strictly-increasing `Vec<i64>`
+/// (8 B/entry instead of ~24 B/entry for a `HashSet`).
 pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<Vec<i64>> {
     if zstd_bytes.is_empty() {
         return Ok(Vec::new());
@@ -132,9 +132,15 @@ pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<Vec<i64>> {
     let count = raw.len() / 8;
     let mut vec = Vec::with_capacity(count);
     let mut cur: i64 = 0;
-    for chunk in raw.as_chunks::<8>().0 {
+    for (idx, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
         let delta = i64::from_le_bytes(*chunk);
-        cur = cur.wrapping_add(delta);
+        let next = cur.wrapping_add(delta);
+        if idx > 0 && next < cur {
+            return Err(DataFusionError::Execution(
+                "Corrupt warm_starts payload: positions are not sorted".into(),
+            ));
+        }
+        cur = next;
         vec.push(cur);
     }
     Ok(vec)
@@ -145,6 +151,8 @@ pub struct VepVariationBuildExec {
     pub config: VariationBuildConfig,
     schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
+    /// Shared decompressed warm-start array reused across all local partitions on this worker.
+    warm_starts_cache: Arc<std::sync::Mutex<Option<Arc<Vec<i64>>>>>,
 }
 
 impl VepVariationBuildExec {
@@ -161,7 +169,23 @@ impl VepVariationBuildExec {
             config,
             schema,
             plan_properties,
+            warm_starts_cache: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn get_or_decompress_warm_starts(
+        cache: &std::sync::Mutex<Option<Arc<Vec<i64>>>>,
+        zstd_bytes: &[u8],
+    ) -> Result<Arc<Vec<i64>>> {
+        let mut guard = cache
+            .lock()
+            .map_err(|_| DataFusionError::Execution("warm_starts cache mutex poisoned".into()))?;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let decoded = Arc::new(decompress_warm_starts(zstd_bytes)?);
+        *guard = Some(Arc::clone(&decoded));
+        Ok(decoded)
     }
 
     pub fn encode_payload(&self) -> Result<Vec<u8>> {
@@ -267,12 +291,14 @@ impl ExecutionPlan for VepVariationBuildExec {
         // compression, and disk I/O run on Tokio's blocking thread pool rather
         // than starving async worker threads.
         let write_cfg = cfg;
+        let warm_cache = Arc::clone(&self.warm_starts_cache);
         builder.spawn_blocking(move || {
             let Some((out_schema, target_proj_schema)) = schema_rx.blocking_recv().ok().flatten()
             else {
                 return Ok(());
             };
-            let warm_starts = decompress_warm_starts(&write_cfg.warm_starts_zstd)?;
+            let warm_starts =
+                Self::get_or_decompress_warm_starts(&warm_cache, &write_cfg.warm_starts_zstd)?;
             let tmp_base = std::env::temp_dir().join(format!(
                 "vepyr_wvar_{}_p{:04}",
                 unique_temp_suffix(),
@@ -446,7 +472,7 @@ async fn scan_variation_worker_partition(
         scanned_plan
     };
     let actual_parts = inner_plan.properties().partitioning.partition_count();
-    if actual_parts == 1 && cfg.meta.total_partitions > 1 {
+    if actual_parts == 1 && cfg.meta.total_partitions > 1 && global_part == 0 {
         log::warn!(
             "VepVariationBuildExec({}): provider exposed only 1 partition (requested {}); execution will not scale across tasks",
             cfg.meta.chrom,
@@ -587,8 +613,23 @@ fn split_variation_tiers_single_pass(
     let mut warm_count = 0usize;
     let mut cold_count = 0usize;
 
+    let mut cursor = 0usize;
+    let mut prev_pos: Option<i64> = None;
     for row in 0..n {
-        let is_warm = !start.is_null(row) && warm_starts.binary_search(&start.value(row)).is_ok();
+        let is_warm = if start.is_null(row) || warm_starts.is_empty() {
+            false
+        } else {
+            let pos = start.value(row);
+            if prev_pos.is_some_and(|p| pos < p) {
+                cursor = warm_starts.partition_point(|&w| w < pos);
+            } else {
+                while cursor < warm_starts.len() && warm_starts[cursor] < pos {
+                    cursor += 1;
+                }
+            }
+            prev_pos = Some(pos);
+            cursor < warm_starts.len() && warm_starts[cursor] == pos
+        };
         if is_warm {
             tier_values.push(0i8);
             warm_mask.push(true);
@@ -785,16 +826,8 @@ pub async fn collect_variation_chunks_to_parquet(
     let out_tmp = TempFileGuard::sibling_of(shard_path);
 
     if ordered_paths.is_empty() {
-        // Mirror context entities & upstream: do not write a 0-row shard;
-        // remove any stale prior shard so manifest and disk stay consistent.
-        if shard_path.exists() {
-            std::fs::remove_file(shard_path).map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "Failed to remove stale variation shard '{}': {e}",
-                    shard_path.display()
-                ))
-            })?;
-        }
+        // Mirror context entities & upstream: do not write a 0-row shard.
+        // Caller updates chrom_manifest.json first, then removes any stale shard.
         return Ok((0, wire_bytes));
     }
 

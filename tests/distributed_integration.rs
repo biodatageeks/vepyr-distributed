@@ -626,6 +626,22 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
             .unwrap();
     assert!(!planned_specs.is_empty());
 
+    // Also verify true multi-partition intra-chromosome splitting on a multi-block BGZF VCF
+    let multi_vcf = fixture.join("multi_block_chr22.vcf.gz");
+    let multi_specs =
+        plan_balanced_vcf_partitions(multi_vcf.to_str().unwrap(), 4, Some(&["chr22".to_string()]))
+            .unwrap();
+    assert!(
+        multi_specs.len() > 1,
+        "multi-block BGZF chr22 VCF must split into >1 intra-chromosome partitions (got {})",
+        multi_specs.len()
+    );
+    for (i, s) in multi_specs.iter().enumerate() {
+        assert_eq!(s.partition_idx, i as u32);
+        assert!(!s.regions.is_empty());
+        assert!(s.regions.iter().all(|r| r.chrom == "chr22"));
+    }
+
     // 2. Distributed 2-worker annotation tested with BOTH:
     //    - `plan_balanced_vcf_partitions` output from `.tbi`, and
     //    - 4 explicit intra-chromosome boundary-splitting intervals,

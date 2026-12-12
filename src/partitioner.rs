@@ -15,6 +15,7 @@ use serde_json::Value;
 
 /// Serializable 1-based closed genomic interval (`None` = open bound).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegionRange {
     pub chrom: String,
     pub start: Option<i64>,
@@ -23,6 +24,7 @@ pub struct RegionRange {
 
 /// One globally ordered, byte-balanced partition assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BalancedPartitionSpec {
     pub partition_idx: u32,
     pub regions: Vec<RegionRange>,
