@@ -18,7 +18,10 @@ import pyarrow.parquet as pq
 ENTITY_SORT_KEYS = {
     "transcript": (["chrom", "start"], ["chrom", "stable_id"]),
     "exon": (["transcript_id", "start"], ["chrom", "transcript_id", "exon_number"]),
-    "regulatory": (["chrom", "start"], ["chrom", "start", "end", "stable_id"]),
+    "regulatory": (
+        ["chrom", "start"],
+        ["chrom", "start", "end", "stable_id", "source_file"],
+    ),
     "motif": (["chrom", "start"], ["chrom", "start", "end"]),
     "variation": (["tier", "start"], None),
 }
@@ -66,12 +69,26 @@ def hash_parquet_content(path: str, entity: str) -> dict:
                 writer.write_batch(batch)
         h.update(sink.getvalue().to_pybytes())
     else:
-        # Large variation shards (up to 145M rows / 2.5 GB): stream batch-by-batch
-        # in physical file order while verifying monotonic (tier, start).
+        # Large variation shards (up to 145M rows / 2.5 GB): stream in physical
+        # file order while verifying monotonic (tier, start), rechunking into
+        # fixed 65,536-row batches so the content hash is completely invariant
+        # to Parquet row-group boundaries.
         prev_key = None
-        for batch in pf.iter_batches(batch_size=65536):
+        chunk_rows = 65536
+        pending: list[pa.RecordBatch] = []
+        pending_rows = 0
+
+        def flush_batch(batch: pa.RecordBatch) -> None:
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_stream(sink, batch.schema) as writer:
+                writer.write_batch(batch)
+            h.update(sink.getvalue().to_pybytes())
+
+        for batch in pf.iter_batches(batch_size=chunk_rows):
+            if batch.num_rows == 0:
+                continue
             total_rows += batch.num_rows
-            if sort_cols and batch.num_rows > 0:
+            if sort_cols:
                 tiers = batch.column(batch.schema.get_field_index("tier")).to_pylist()
                 starts = batch.column(batch.schema.get_field_index("start")).to_pylist()
                 for t, s in zip(tiers, starts):
@@ -79,10 +96,30 @@ def hash_parquet_content(path: str, entity: str) -> dict:
                     if prev_key is not None and cur < prev_key:
                         is_sorted = False
                     prev_key = cur
-            sink = pa.BufferOutputStream()
-            with pa.ipc.new_stream(sink, batch.schema) as writer:
-                writer.write_batch(batch)
-            h.update(sink.getvalue().to_pybytes())
+            pending.append(batch)
+            pending_rows += batch.num_rows
+            while pending_rows >= chunk_rows:
+                combined = (
+                    pending[0]
+                    if len(pending) == 1
+                    else pa.Table.from_batches(pending).combine_chunks().to_batches()[0]
+                )
+                flush_batch(combined.slice(0, chunk_rows))
+                rem = combined.slice(chunk_rows)
+                if rem.num_rows > 0:
+                    pending = [rem]
+                    pending_rows = rem.num_rows
+                else:
+                    pending = []
+                    pending_rows = 0
+
+        if pending_rows > 0:
+            combined = (
+                pending[0]
+                if len(pending) == 1
+                else pa.Table.from_batches(pending).combine_chunks().to_batches()[0]
+            )
+            flush_batch(combined)
 
     return {
         "rows": total_rows,
