@@ -36,7 +36,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_bio_format_ensembl_cache::{
@@ -70,13 +70,15 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::cache_scan_exec::parse_cache_source_type;
+use crate::{TempDirGuard, TempFileGuard, unique_temp_suffix};
 
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariationBuildMeta {
     pub raw_cache_root: String,
     pub cache_source_type: String,
+    pub cache_version: String,
     pub chrom: String,
     pub desired_tasks: usize,
     pub partitions_per_task: usize,
@@ -236,31 +238,157 @@ impl ExecutionPlan for VepVariationBuildExec {
             dist_ctx.task_index * self.config.meta.partitions_per_task.max(1) + partition;
         let cfg = self.config.clone();
         let out_schema = Arc::clone(&self.schema);
-        let (tx, rx) = mpsc::channel::<Result<RecordBatch>>(4);
 
-        tokio::spawn(async move {
-            let res = run_variation_worker_partition(cfg, global_part, &tx).await;
-            if let Err(e) = res {
-                let _ = tx.send(Err(e)).await;
+        let mut builder = RecordBatchReceiverStreamBuilder::new(out_schema, 4);
+        let out_tx = builder.tx();
+        let (batch_tx, mut batch_rx) = mpsc::channel::<Result<RecordBatch>>(4);
+        let (schema_tx, schema_rx) =
+            tokio::sync::oneshot::channel::<Option<(SchemaRef, SchemaRef)>>();
+
+        // Async stage: discover and scan only this worker's disjoint BGZF slice.
+        // Spawned via RecordBatchReceiverStreamBuilder so panics propagate as
+        // DataFusionError and stream cancellation aborts the task cleanly.
+        let scan_cfg = cfg.clone();
+        let scan_err_tx = out_tx.clone();
+        builder.spawn(async move {
+            if let Err(e) =
+                scan_variation_worker_partition(scan_cfg, global_part, schema_tx, batch_tx).await
+            {
+                let _ = scan_err_tx.send(Err(e)).await;
             }
+            Ok(())
         });
 
-        let stream = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
+        // Blocking stage: CPU-heavy tier splitting, AF encoding, zstd(3) Parquet
+        // compression, and disk I/O run on Tokio's blocking thread pool rather
+        // than starving async worker threads.
+        let write_cfg = cfg;
+        builder.spawn_blocking(move || {
+            let Some((out_schema, target_proj_schema)) = schema_rx.blocking_recv().ok().flatten()
+            else {
+                return Ok(());
+            };
+            let warm_starts = decompress_warm_starts(&write_cfg.warm_starts_zstd)?;
+            let tmp_base = std::env::temp_dir().join(format!(
+                "vepyr_wvar_{}_p{:04}",
+                unique_temp_suffix(),
+                global_part
+            ));
+            let warm_guard = TempFileGuard::new(tmp_base.with_extension("t0.parquet"));
+            let cold_guard = TempFileGuard::new(tmp_base.with_extension("t1.parquet"));
+
+            let mut warm_writer: Option<VariationParquetShardWriter> = None;
+            let mut cold_writer: Option<VariationParquetShardWriter> = None;
+
+            while let Some(batch_res) = batch_rx.blocking_recv() {
+                let batch = batch_res?;
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let (warm_opt, cold_opt) =
+                    split_variation_tiers_single_pass(&batch, &target_proj_schema, &warm_starts)?;
+
+                if let Some(sub) = warm_opt
+                    && sub.num_rows() > 0
+                {
+                    let encoded = encode_variation_batch(&sub, &out_schema)?;
+                    let w = match warm_writer.as_mut() {
+                        Some(w) => w,
+                        None => {
+                            warm_writer = Some(VariationParquetShardWriter::create(
+                                warm_guard.path(),
+                                Arc::clone(&out_schema),
+                            )?);
+                            warm_writer.as_mut().unwrap()
+                        }
+                    };
+                    w.write(&encoded)?;
+                }
+                if let Some(sub) = cold_opt
+                    && sub.num_rows() > 0
+                {
+                    let encoded = encode_variation_batch(&sub, &out_schema)?;
+                    let w = match cold_writer.as_mut() {
+                        Some(w) => w,
+                        None => {
+                            cold_writer = Some(VariationParquetShardWriter::create(
+                                cold_guard.path(),
+                                Arc::clone(&out_schema),
+                            )?);
+                            cold_writer.as_mut().unwrap()
+                        }
+                    };
+                    w.write(&encoded)?;
+                }
+            }
+
+            let chunk_schema = variation_chunk_schema();
+            for (tier_idx, writer_opt, guard) in [
+                (0i8, warm_writer, warm_guard),
+                (1i8, cold_writer, cold_guard),
+            ] {
+                let Some(w) = writer_opt else {
+                    continue;
+                };
+                let rows_written = w.finish()?;
+                if rows_written == 0 {
+                    continue;
+                }
+                let mut f = File::open(guard.path()).map_err(|e| {
+                    DataFusionError::Execution(format!("Open worker Parquet shard failed: {e}"))
+                })?;
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                let mut seq = 0u32;
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| {
+                        DataFusionError::Execution(format!("Read worker Parquet shard failed: {e}"))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    let out_batch = RecordBatch::try_new(
+                        Arc::clone(&chunk_schema),
+                        vec![
+                            Arc::new(UInt32Array::from(vec![global_part as u32])),
+                            Arc::new(Int8Array::from(vec![tier_idx])),
+                            Arc::new(UInt32Array::from(vec![seq])),
+                            Arc::new(UInt32Array::from(vec![if seq == 0 {
+                                rows_written as u32
+                            } else {
+                                0u32
+                            }])),
+                            Arc::new(BinaryArray::from(vec![&buf[..n]])),
+                        ],
+                    )?;
+                    seq += 1;
+                    if out_tx.blocking_send(Ok(out_batch)).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+
+            Ok(())
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
+
+        Ok(builder.build())
     }
 }
 
-async fn run_variation_worker_partition(
+async fn scan_variation_worker_partition(
     cfg: VariationBuildConfig,
     global_part: usize,
-    tx: &mpsc::Sender<Result<RecordBatch>>,
+    schema_tx: tokio::sync::oneshot::Sender<Option<(SchemaRef, SchemaRef)>>,
+    batch_tx: mpsc::Sender<Result<RecordBatch>>,
 ) -> Result<()> {
-    let warm_starts = decompress_warm_starts(&cfg.warm_starts_zstd)?;
+    if cfg.meta.cache_version.is_empty() || cfg.meta.cache_version == "unknown" {
+        return Err(DataFusionError::Execution(
+            "VepVariationBuildExec requires a valid non-empty cache_version".into(),
+        ));
+    }
     let source_type = parse_cache_source_type(&cfg.meta.cache_source_type)?;
-    let mut opts =
-        EnsemblCacheOptions::new(&cfg.meta.raw_cache_root).with_cache_source_type(source_type);
+    let mut opts = EnsemblCacheOptions::new(&cfg.meta.raw_cache_root)
+        .with_cache_source_type(source_type)
+        .with_expected_cache_version(&cfg.meta.cache_version);
     opts.target_partitions = Some(cfg.meta.total_partitions.max(1));
     opts.preserve_sort_order = Some(true);
     let provider = EnsemblCacheTableProvider::for_entity(EnsemblEntityKind::Variation, opts)
@@ -318,7 +446,15 @@ async fn run_variation_worker_partition(
         actual_parts,
         cfg.meta.total_partitions
     );
+    if actual_parts > cfg.meta.total_partitions.max(1) {
+        let _ = schema_tx.send(None);
+        return Err(DataFusionError::Execution(format!(
+            "VepVariationBuildExec partition count mismatch: provider created {actual_parts} partitions, exceeding total_partitions={}",
+            cfg.meta.total_partitions
+        )));
+    }
     if global_part >= actual_parts {
+        let _ = schema_tx.send(None);
         return Ok(());
     }
 
@@ -327,118 +463,25 @@ async fn run_variation_worker_partition(
     let out_schema = Arc::new(with_cache_identity_metadata(
         projected.as_ref(),
         &cfg.meta.cache_source_type,
-        "116",
+        &cfg.meta.cache_version,
     ));
     let target_proj_schema = Arc::new(variation_projected_schema(
         inner_plan.schema().as_ref(),
         &cfg.meta.cache_source_type,
     )?);
 
-    // Worker builds BOTH pre-compressed zstd(3) + PageIndex Parquet shards
-    // locally in a SINGLE pass over its BGZF partition.
-    let tmp_prefix = std::env::temp_dir().join(format!(
-        "vepyr_wvar_{}_{}_p{:04}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-        global_part
-    ));
-    let warm_path = tmp_prefix.with_extension("t0.parquet");
-    let cold_path = tmp_prefix.with_extension("t1.parquet");
-
-    let mut warm_writer: Option<VariationParquetShardWriter> = None;
-    let mut cold_writer: Option<VariationParquetShardWriter> = None;
+    if schema_tx
+        .send(Some((out_schema, target_proj_schema)))
+        .is_err()
+    {
+        return Ok(());
+    }
 
     let mut inner_stream = inner_plan.execute(global_part, local_ctx.task_ctx())?;
     while let Some(batch_res) = inner_stream.next().await {
-        let batch = batch_res?;
-        if batch.num_rows() == 0 {
-            continue;
+        if batch_tx.send(batch_res).await.is_err() {
+            return Ok(());
         }
-        let (warm_opt, cold_opt) =
-            split_variation_tiers_single_pass(&batch, &target_proj_schema, &warm_starts)?;
-
-        if let Some(sub) = warm_opt
-            && sub.num_rows() > 0
-        {
-            let encoded = encode_variation_batch(&sub, &out_schema)?;
-            let w = match warm_writer.as_mut() {
-                Some(w) => w,
-                None => {
-                    warm_writer = Some(VariationParquetShardWriter::create(
-                        &warm_path,
-                        Arc::clone(&out_schema),
-                    )?);
-                    warm_writer.as_mut().unwrap()
-                }
-            };
-            w.write(&encoded)?;
-        }
-        if let Some(sub) = cold_opt
-            && sub.num_rows() > 0
-        {
-            let encoded = encode_variation_batch(&sub, &out_schema)?;
-            let w = match cold_writer.as_mut() {
-                Some(w) => w,
-                None => {
-                    cold_writer = Some(VariationParquetShardWriter::create(
-                        &cold_path,
-                        Arc::clone(&out_schema),
-                    )?);
-                    cold_writer.as_mut().unwrap()
-                }
-            };
-            w.write(&encoded)?;
-        }
-    }
-
-    let chunk_schema = variation_chunk_schema();
-    for (tier_idx, writer_opt, path) in
-        [(0i8, warm_writer, warm_path), (1i8, cold_writer, cold_path)]
-    {
-        let Some(w) = writer_opt else {
-            continue;
-        };
-        let rows_written = w.finish()?;
-        if rows_written == 0 {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let mut f = File::open(&path).map_err(|e| {
-            DataFusionError::Execution(format!("Open worker Parquet shard failed: {e}"))
-        })?;
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut seq = 0u32;
-        loop {
-            let n = f.read(&mut buf).map_err(|e| {
-                DataFusionError::Execution(format!("Read worker Parquet shard failed: {e}"))
-            })?;
-            if n == 0 {
-                break;
-            }
-            let out_batch = RecordBatch::try_new(
-                Arc::clone(&chunk_schema),
-                vec![
-                    Arc::new(UInt32Array::from(vec![global_part as u32])),
-                    Arc::new(Int8Array::from(vec![tier_idx])),
-                    Arc::new(UInt32Array::from(vec![seq])),
-                    Arc::new(UInt32Array::from(vec![if seq == 0 {
-                        rows_written as u32
-                    } else {
-                        0u32
-                    }])),
-                    Arc::new(BinaryArray::from(vec![&buf[..n]])),
-                ],
-            )?;
-            seq += 1;
-            if tx.send(Ok(out_batch)).await.is_err() {
-                let _ = std::fs::remove_file(&path);
-                return Ok(());
-            }
-        }
-        let _ = std::fs::remove_file(&path);
     }
 
     Ok(())
@@ -638,19 +681,13 @@ pub async fn collect_variation_chunks_to_parquet(
     shard_path: &Path,
     out_schema: SchemaRef,
 ) -> Result<(usize, u64)> {
-    let spool_dir = std::env::temp_dir().join(format!(
-        "vepyr_var_pqspool_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&spool_dir)
-        .map_err(|e| DataFusionError::Execution(format!("Create var spool dir failed: {e}")))?;
+    let spool_guard = TempDirGuard::create("vepyr_var_pqspool")?;
+    let spool_dir = spool_guard.path();
 
     let mut spool_files: BTreeMap<(i8, u32), (std::path::PathBuf, BufWriter<File>)> =
         BTreeMap::new();
+    let mut expected_seq: BTreeMap<(i8, u32), u32> = BTreeMap::new();
+    let mut declared_rows: BTreeMap<(i8, u32), usize> = BTreeMap::new();
     let mut wire_bytes: u64 = 0;
 
     while let Some(batch_res) = stream.next().await {
@@ -665,6 +702,16 @@ pub async fn collect_variation_chunks_to_parquet(
             .as_any()
             .downcast_ref::<Int8Array>()
             .ok_or_else(|| DataFusionError::Execution("tier column missing".into()))?;
+        let seq_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| DataFusionError::Execution("seq column missing".into()))?;
+        let rows_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| DataFusionError::Execution("rows column missing".into()))?;
         let pq_col = batch
             .column(4)
             .as_any()
@@ -674,13 +721,36 @@ pub async fn collect_variation_chunks_to_parquet(
         for row in 0..batch.num_rows() {
             let p = part_col.value(row);
             let t = tier_col.value(row);
+            let seq = seq_col.value(row);
+            let rows_val = rows_col.value(row) as usize;
             let payload = pq_col.value(row);
+
+            let exp = expected_seq.entry((t, p)).or_insert(0);
+            if seq != *exp {
+                return Err(DataFusionError::Execution(format!(
+                    "Out-of-order or missing variation chunk for tier={t} part={p}: expected seq={}, got seq={seq}",
+                    *exp
+                )));
+            }
+            *exp += 1;
+            if seq == 0 {
+                declared_rows.insert((t, p), rows_val);
+            }
+
             wire_bytes += payload.len() as u64;
-            let entry = spool_files.entry((t, p)).or_insert_with(|| {
-                let path = spool_dir.join(format!("t{t}_p{p:05}.parquet"));
-                let f = File::create(&path).expect("create variation parquet spool file");
-                (path, BufWriter::with_capacity(1024 * 1024, f))
-            });
+            let entry = match spool_files.entry((t, p)) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let path = spool_dir.join(format!("t{t}_p{p:05}.parquet"));
+                    let f = File::create(&path).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to create variation parquet spool file '{}': {e}",
+                            path.display()
+                        ))
+                    })?;
+                    v.insert((path, BufWriter::with_capacity(1024 * 1024, f)))
+                }
+            };
             entry
                 .1
                 .write_all(payload)
@@ -698,10 +768,12 @@ pub async fn collect_variation_chunks_to_parquet(
     }
     ordered_paths.sort_by_key(|&(t, p, _)| (t, p));
 
+    let out_tmp = TempFileGuard::sibling_of(shard_path);
+
     if ordered_paths.is_empty() {
-        let _ = std::fs::remove_dir_all(&spool_dir);
-        let w = VariationParquetShardWriter::create(shard_path, Arc::clone(&out_schema))?;
+        let w = VariationParquetShardWriter::create(out_tmp.path(), Arc::clone(&out_schema))?;
         let rows = w.finish()?;
+        out_tmp.persist(shard_path)?;
         return Ok((rows, wire_bytes));
     }
 
@@ -722,14 +794,14 @@ pub async fn collect_variation_chunks_to_parquet(
     }
     let props = Arc::new(props_builder.build());
 
-    let out_file = File::create(shard_path)
+    let out_file = File::create(out_tmp.path())
         .map_err(|e| DataFusionError::Execution(format!("create output shard failed: {e}")))?;
     let out_buf = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
     let mut file_writer = SerializedFileWriter::new(out_buf, pq_schema, props)
         .map_err(|e| DataFusionError::Execution(format!("SerializedFileWriter init: {e}")))?;
 
     let mut total_rows: usize = 0;
-    for (_t, _p, path) in ordered_paths {
+    for (t, p, path) in ordered_paths {
         let src_file = File::open(&path)
             .map_err(|e| DataFusionError::Execution(format!("open shard failed: {e}")))?;
         let meta = ParquetMetaDataReader::new()
@@ -739,6 +811,7 @@ pub async fn collect_variation_chunks_to_parquet(
         let col_indexes = meta.column_index();
         let off_indexes = meta.offset_index();
 
+        let mut shard_rows: usize = 0;
         for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
             let rg_ci = col_indexes.and_then(|ci| ci.get(rg_idx));
             let rg_oi = off_indexes.and_then(|oi| oi.get(rg_idx));
@@ -761,15 +834,23 @@ pub async fn collect_variation_chunks_to_parquet(
             rg_out
                 .close()
                 .map_err(|e| DataFusionError::Execution(format!("rg_out close: {e}")))?;
-            total_rows += rg.num_rows() as usize;
+            shard_rows += rg.num_rows() as usize;
         }
+        if let Some(&expected) = declared_rows.get(&(t, p))
+            && shard_rows != expected
+        {
+            return Err(DataFusionError::Execution(format!(
+                "Variation shard row count mismatch for tier={t} part={p}: declared {expected}, spliced {shard_rows}"
+            )));
+        }
+        total_rows += shard_rows;
         let _ = std::fs::remove_file(&path);
     }
 
     file_writer
         .close()
         .map_err(|e| DataFusionError::Execution(format!("SerializedFileWriter close: {e}")))?;
-    let _ = std::fs::remove_dir_all(&spool_dir);
+    out_tmp.persist(shard_path)?;
 
     Ok((total_rows, wire_bytes))
 }

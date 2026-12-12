@@ -15,8 +15,103 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{
     DistributedExt, SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a unique process-local suffix for temporary files and directories.
+pub fn unique_temp_suffix() -> String {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}_{}_{}", std::process::id(), nanos, seq)
+}
+
+/// RAII guard for a temporary file that removes the file on drop unless
+/// [`TempFileGuard::persist`] succeeds.
+pub struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// Create a sibling temporary path in the same directory as `target` so
+    /// [`Self::persist`] performs an atomic same-filesystem rename.
+    pub fn sibling_of(target: &Path) -> Self {
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output");
+        let tmp_name = format!(".{file_name}.tmp.{}", unique_temp_suffix());
+        let tmp_path = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+        Self::new(tmp_path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Atomically rename the temporary file to `target` and disarm cleanup.
+    pub fn persist(mut self, target: &Path) -> Result<(), DataFusionError> {
+        std::fs::rename(&self.path, target).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to atomically rename '{}' to '{}': {e}",
+                self.path.display(),
+                target.display()
+            ))
+        })?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// RAII guard for a temporary directory removed recursively on drop.
+pub struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub fn create(prefix: &str) -> Result<Self, DataFusionError> {
+        let path = std::env::temp_dir().join(format!("{prefix}_{}", unique_temp_suffix()));
+        std::fs::create_dir_all(&path).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to create temporary directory '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 use crate::annotate_exec::{
     vep_annotate_desired_task_count_handler, vep_annotate_scale_up_leaf_node_handler,
@@ -118,13 +213,33 @@ pub fn codec_arc() -> Arc<VepDistributedCodec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotate_exec::{VepAnnotateConfig, VepAnnotateExec};
+    use crate::annotate_exec::{
+        VepAnnotateConfig, VepAnnotateExec, stream_vcf_chunks_to_writer,
+        vep_annotate_scale_up_leaf_node_handler,
+    };
+    use crate::cache_scan_exec::{
+        EnsemblCacheScanExec, EnsemblScanConfig, chrom_eq_filter_matches,
+        ensembl_scan_scale_up_leaf_node_handler,
+    };
     use crate::partitioner::{BalancedPartitionSpec, RegionRange};
     use crate::variation_build_exec::{
-        VariationBuildConfig, VariationBuildMeta, VepVariationBuildExec, compress_warm_starts,
-        decompress_warm_starts,
+        VariationBuildConfig, VariationBuildMeta, VepVariationBuildExec,
+        collect_variation_chunks_to_parquet, compress_warm_starts, decompress_warm_starts,
+        variation_build_scale_up_leaf_node_handler, variation_chunk_schema,
     };
-    use std::collections::BTreeSet;
+    use arrow::array::{
+        BinaryArray, BooleanArray, Int8Array, RecordBatch, StringArray, UInt32Array, UInt64Array,
+    };
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::{col, lit};
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion_bio_function_vep::parquet_cache::write::VariationParquetShardWriter;
+    use datafusion_distributed::ScaleUpLeafNodeEvent;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use std::collections::{BTreeSet, HashSet};
+    use std::fs::File;
 
     #[test]
     fn static_worker_resolver_normalizes_urls() {
@@ -154,50 +269,443 @@ mod tests {
     }
 
     #[test]
-    fn vep_annotate_exec_payload_roundtrip() {
+    fn vep_annotate_exec_payload_roundtrip_checks_all_fields() {
         let cfg = VepAnnotateConfig {
             vcf_path: "/data/input/test.vcf.gz".to_string(),
             cache_dir: "/data/cache".to_string(),
             fasta_path: Some("/data/ref/ref.fa".to_string()),
-            options_json: "{}".to_string(),
+            options_json: "{\"hgvs\":true}".to_string(),
             local_workers: 2,
             desired_tasks: 4,
             partitions_per_task: 2,
         };
-        let specs = vec![BalancedPartitionSpec {
-            partition_idx: 0,
-            regions: vec![RegionRange {
-                chrom: "chr1".to_string(),
-                start: Some(1),
-                end: Some(10_000_000),
-            }],
-            estimated_bytes: 1_000_000,
-        }];
-        let exec = VepAnnotateExec::new(cfg, specs);
+        let specs = vec![
+            BalancedPartitionSpec {
+                partition_idx: 0,
+                regions: vec![RegionRange {
+                    chrom: "chr1".to_string(),
+                    start: Some(1),
+                    end: Some(10_000_000),
+                }],
+                estimated_bytes: 1_000_000,
+            },
+            BalancedPartitionSpec {
+                partition_idx: 1,
+                regions: vec![RegionRange {
+                    chrom: "chr1".to_string(),
+                    start: Some(10_000_001),
+                    end: None,
+                }],
+                estimated_bytes: 500_000,
+            },
+        ];
+        let exec = VepAnnotateExec::new(cfg.clone(), specs.clone());
         let bytes = exec.encode_payload().unwrap();
-        let decoded = VepAnnotateExec::decode_payload(&bytes).unwrap();
-        assert_eq!(decoded.name(), "VepAnnotateExec");
+        let decoded_plan = VepAnnotateExec::decode_payload(&bytes).unwrap();
+        assert_eq!(decoded_plan.name(), "VepAnnotateExec");
+        let decoded = decoded_plan
+            .downcast_ref::<VepAnnotateExec>()
+            .expect("VepAnnotateExec");
+        assert_eq!(decoded.config, cfg);
+        assert_eq!(decoded.tasks.len(), 1);
+        assert_eq!(decoded.tasks[0].len(), 2);
+        let decoded_specs: Vec<BalancedPartitionSpec> = decoded.tasks[0]
+            .iter()
+            .flat_map(|slot| slot.iter().cloned())
+            .collect();
+        assert_eq!(decoded_specs.len(), specs.len());
+        let decoded_ids: HashSet<u32> = decoded_specs.iter().map(|s| s.partition_idx).collect();
+        assert_eq!(decoded_ids, HashSet::from([0, 1]));
     }
 
     #[test]
-    fn vep_variation_build_exec_payload_roundtrip() {
+    fn vep_variation_build_exec_payload_roundtrip_checks_all_fields() {
         let mut warm = BTreeSet::new();
         warm.insert(12_345);
         warm.insert(67_890);
+        let warm_bytes = compress_warm_starts(&warm).unwrap();
+        let meta = VariationBuildMeta {
+            raw_cache_root: "/data/raw".to_string(),
+            cache_source_type: "merged".to_string(),
+            cache_version: "115".to_string(),
+            chrom: "22".to_string(),
+            desired_tasks: 4,
+            partitions_per_task: 2,
+            total_partitions: 8,
+        };
         let cfg = VariationBuildConfig {
-            meta: VariationBuildMeta {
-                raw_cache_root: "/data/raw".to_string(),
-                cache_source_type: "merged".to_string(),
-                chrom: "22".to_string(),
-                desired_tasks: 4,
-                partitions_per_task: 2,
-                total_partitions: 8,
-            },
-            warm_starts_zstd: compress_warm_starts(&warm).unwrap(),
+            meta: meta.clone(),
+            warm_starts_zstd: warm_bytes.clone(),
         };
         let exec = VepVariationBuildExec::new(cfg);
         let bytes = exec.encode_payload().unwrap();
-        let decoded = VepVariationBuildExec::decode_payload(&bytes).unwrap();
-        assert_eq!(decoded.name(), "VepVariationBuildExec");
+        let decoded_plan = VepVariationBuildExec::decode_payload(&bytes).unwrap();
+        assert_eq!(decoded_plan.name(), "VepVariationBuildExec");
+        let decoded = decoded_plan
+            .downcast_ref::<VepVariationBuildExec>()
+            .expect("VepVariationBuildExec");
+        assert_eq!(decoded.config.meta, meta);
+        assert_eq!(decoded.config.warm_starts_zstd, warm_bytes);
+    }
+
+    #[test]
+    fn ensembl_cache_scan_exec_payload_roundtrip_checks_all_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("22")).unwrap();
+        std::fs::write(dir.path().join("22/all_vars.gz"), b"").unwrap();
+        std::fs::write(
+            dir.path().join("info.txt"),
+            "species\thomo_sapiens\nassembly\tGRCh38\ncache_version\t115\nvar_type\ttabix\n\
+             variation_cols\tchr,variation_name,start,end,allele_string\n",
+        )
+        .unwrap();
+        let cfg = EnsemblScanConfig {
+            raw_cache_root: dir.path().to_str().unwrap().to_string(),
+            entity_kind: "variation".to_string(),
+            cache_source_type: "merged".to_string(),
+            chrom_filter: Some("22".to_string()),
+            desired_tasks: 2,
+            partitions_per_task: 2,
+            total_partitions: 4,
+            projection: Some(vec![0, 1]),
+            preserve_sort_order: false,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("chrom", DataType::Utf8, false),
+            Field::new("start", DataType::Int64, false),
+        ]));
+        let exec = EnsemblCacheScanExec::new(cfg.clone(), Arc::clone(&schema));
+        let bytes = exec.encode_payload().unwrap();
+        let decoded_plan = EnsemblCacheScanExec::decode_payload(&bytes).unwrap();
+        assert_eq!(decoded_plan.name(), "EnsemblCacheScanExec");
+        let decoded = decoded_plan
+            .downcast_ref::<EnsemblCacheScanExec>()
+            .expect("EnsemblCacheScanExec");
+        assert_eq!(decoded.config, cfg);
+        assert_eq!(decoded.schema().fields().len(), 2);
+    }
+
+    #[test]
+    fn scale_up_handlers_assign_every_partition_exactly_once() {
+        let session_cfg = SessionConfig::new();
+        let cfg = VepAnnotateConfig {
+            vcf_path: "/data/in.vcf.gz".to_string(),
+            cache_dir: "/data/cache".to_string(),
+            fasta_path: None,
+            options_json: "{}".to_string(),
+            local_workers: 1,
+            desired_tasks: 4,
+            partitions_per_task: 2,
+        };
+        let specs: Vec<BalancedPartitionSpec> = (0..11u32)
+            .map(|i| BalancedPartitionSpec {
+                partition_idx: i,
+                regions: vec![RegionRange {
+                    chrom: "chr1".to_string(),
+                    start: Some((i as i64) * 100 + 1),
+                    end: Some((i as i64 + 1) * 100),
+                }],
+                estimated_bytes: (11 - i as u64) * 1000,
+            })
+            .collect();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(VepAnnotateExec::new(cfg, specs));
+        let ev = ScaleUpLeafNodeEvent {
+            plan: &plan,
+            task_count: 4,
+            session_config: &session_cfg,
+        };
+        let resp = vep_annotate_scale_up_leaf_node_handler(ev)
+            .expect("handler matched")
+            .unwrap();
+        let scaled = resp
+            .plan
+            .downcast_ref::<VepAnnotateExec>()
+            .expect("VepAnnotateExec");
+        assert_eq!(scaled.tasks.len(), 4);
+        let mut seen = Vec::new();
+        for task_slots in &scaled.tasks {
+            assert_eq!(task_slots.len(), 2);
+            for slot in task_slots {
+                for sp in slot {
+                    seen.push(sp.partition_idx);
+                }
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..11u32).collect::<Vec<_>>());
+
+        // Check EnsemblCacheScanExec and VepVariationBuildExec scale-up handlers
+        let scan_schema = Arc::new(Schema::new(vec![Field::new(
+            "chrom",
+            DataType::Utf8,
+            false,
+        )]));
+        let scan_plan: Arc<dyn ExecutionPlan> = Arc::new(EnsemblCacheScanExec::new(
+            EnsemblScanConfig {
+                raw_cache_root: "/raw".into(),
+                entity_kind: "exon".into(),
+                cache_source_type: "merged".into(),
+                chrom_filter: Some("1".into()),
+                desired_tasks: 1,
+                partitions_per_task: 2,
+                total_partitions: 2,
+                projection: None,
+                preserve_sort_order: false,
+            },
+            scan_schema,
+        ));
+        let scan_scaled = ensembl_scan_scale_up_leaf_node_handler(ScaleUpLeafNodeEvent {
+            plan: &scan_plan,
+            task_count: 3,
+            session_config: &session_cfg,
+        })
+        .unwrap()
+        .unwrap();
+        let scan_exec = scan_scaled
+            .plan
+            .downcast_ref::<EnsemblCacheScanExec>()
+            .unwrap();
+        assert_eq!(scan_exec.config.desired_tasks, 3);
+        assert_eq!(scan_exec.config.total_partitions, 6);
+
+        let var_plan: Arc<dyn ExecutionPlan> =
+            Arc::new(VepVariationBuildExec::new(VariationBuildConfig {
+                meta: VariationBuildMeta {
+                    raw_cache_root: "/raw".into(),
+                    cache_source_type: "merged".into(),
+                    cache_version: "115".into(),
+                    chrom: "22".into(),
+                    desired_tasks: 1,
+                    partitions_per_task: 2,
+                    total_partitions: 2,
+                },
+                warm_starts_zstd: vec![],
+            }));
+        let var_scaled = variation_build_scale_up_leaf_node_handler(ScaleUpLeafNodeEvent {
+            plan: &var_plan,
+            task_count: 4,
+            session_config: &session_cfg,
+        })
+        .unwrap()
+        .unwrap();
+        let var_exec = var_scaled
+            .plan
+            .downcast_ref::<VepVariationBuildExec>()
+            .unwrap();
+        assert_eq!(var_exec.config.meta.desired_tasks, 4);
+        assert_eq!(var_exec.config.meta.total_partitions, 8);
+    }
+
+    #[test]
+    fn chrom_eq_filter_matches_strictly() {
+        assert!(chrom_eq_filter_matches(&col("chrom").eq(lit("1")), "1"));
+        assert!(chrom_eq_filter_matches(&col("chrom").eq(lit("1")), "chr1"));
+        assert!(chrom_eq_filter_matches(&lit("22").eq(col("chrom")), "22"));
+        assert!(!chrom_eq_filter_matches(&col("chrom").eq(lit("2")), "1"));
+        assert!(!chrom_eq_filter_matches(&col("chrom").eq(lit("chr1")), "1"));
+        assert!(!chrom_eq_filter_matches(
+            &col("chrom").not_eq(lit("1")),
+            "1"
+        ));
+        assert!(!chrom_eq_filter_matches(&col("start").eq(lit(100)), "1"));
+    }
+
+    #[tokio::test]
+    async fn stream_vcf_chunks_assembles_ordered_and_rejects_seq_gap() {
+        let schema = crate::annotate_exec::vcf_chunk_schema();
+        let z0 = zstd::bulk::compress(b"chr1\t10\t.\tA\tG\n", 1).unwrap();
+        let z1 = zstd::bulk::compress(b"chr1\t20\t.\tC\tT\n", 1).unwrap();
+        let z2 = zstd::bulk::compress(b"chr1\t30\t.\tG\tA\n", 1).unwrap();
+
+        // Deliver partition 1 BEFORE partition 0 to test deterministic re-ordering
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![1u32])),
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(BinaryArray::from(vec![z2.as_slice()])),
+                Arc::new(UInt64Array::from(vec![1u64])),
+            ],
+        )
+        .unwrap();
+        let b0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 0u32])),
+                Arc::new(UInt32Array::from(vec![0u32, 1u32])),
+                Arc::new(BinaryArray::from(vec![z0.as_slice(), z1.as_slice()])),
+                Arc::new(UInt64Array::from(vec![1u64, 1u64])),
+            ],
+        )
+        .unwrap();
+
+        // Uncompressed VCF assembly
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(vec![Ok(b1.clone()), Ok(b0.clone())]),
+        ));
+        let mut plain_out = Vec::new();
+        let stats = stream_vcf_chunks_to_writer(stream, &mut plain_out, false)
+            .await
+            .unwrap();
+        assert_eq!(stats.total_rows, 3);
+        assert_eq!(
+            plain_out,
+            b"chr1\t10\t.\tA\tG\nchr1\t20\t.\tC\tT\nchr1\t30\t.\tG\tA\n"
+        );
+        assert!(stats.body_sha256.is_some());
+
+        // RFC 8878 zstd passthrough assembly
+        let stream_zst = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(vec![Ok(b1), Ok(b0)]),
+        ));
+        let mut zst_out = Vec::new();
+        let stats_zst = stream_vcf_chunks_to_writer(stream_zst, &mut zst_out, true)
+            .await
+            .unwrap();
+        assert_eq!(stats_zst.total_rows, 3);
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(zst_out)).unwrap();
+        assert_eq!(decoded, plain_out);
+
+        // Missing chunk_seq (starts at 1 instead of 0) must fail
+        let bad = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(UInt32Array::from(vec![1u32])),
+                Arc::new(BinaryArray::from(vec![z0.as_slice()])),
+                Arc::new(UInt64Array::from(vec![1u64])),
+            ],
+        )
+        .unwrap();
+        let bad_stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(vec![Ok(bad)]),
+        ));
+        let mut sink = Vec::new();
+        let err = stream_vcf_chunks_to_writer(bad_stream, &mut sink, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Out-of-order or missing VCF chunk")
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_variation_chunks_splices_ordered_and_rejects_seq_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tier", DataType::Int8, false),
+            Field::new("start", DataType::UInt32, false),
+            Field::new("allele_string", DataType::Utf8, false),
+            Field::new("failed", DataType::Boolean, false),
+        ]));
+
+        let make_shard = |name: &str, tier: i8, starts: Vec<u32>| -> Vec<u8> {
+            let p = dir.path().join(name);
+            let mut w = VariationParquetShardWriter::create(&p, Arc::clone(&schema)).unwrap();
+            let n = starts.len();
+            let b = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int8Array::from(vec![tier; n])),
+                    Arc::new(UInt32Array::from(starts)),
+                    Arc::new(StringArray::from(vec!["A/G"; n])),
+                    Arc::new(BooleanArray::from(vec![false; n])),
+                ],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.finish().unwrap();
+            std::fs::read(&p).unwrap()
+        };
+
+        let p0_t0 = make_shard("p0_t0.parquet", 0, vec![10, 20]);
+        let p1_t0 = make_shard("p1_t0.parquet", 0, vec![30]);
+        let p0_t1 = make_shard("p0_t1.parquet", 1, vec![15, 25]);
+
+        let chunk_schema = variation_chunk_schema();
+        // Deliver out of order across (tier, part_idx) and split p0_t0 across two seq chunks
+        let split_at = p0_t0.len() / 2;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&chunk_schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 1u32, 0u32, 0u32])),
+                Arc::new(Int8Array::from(vec![1i8, 0i8, 0i8, 0i8])),
+                Arc::new(UInt32Array::from(vec![0u32, 0u32, 0u32, 1u32])),
+                Arc::new(UInt32Array::from(vec![2u32, 1u32, 2u32, 0u32])),
+                Arc::new(BinaryArray::from(vec![
+                    p0_t1.as_slice(),
+                    p1_t0.as_slice(),
+                    &p0_t0[..split_at],
+                    &p0_t0[split_at..],
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let out_path = dir.path().join("chr22.parquet");
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&chunk_schema),
+            futures::stream::iter(vec![Ok(batch)]),
+        ));
+        let (rows, _) = collect_variation_chunks_to_parquet(stream, &out_path, Arc::clone(&schema))
+            .await
+            .unwrap();
+        assert_eq!(rows, 5);
+
+        // Verify PageIndex present and exact (tier, start) order: (0,10), (0,20), (0,30), (1,15), (1,25)
+        let f = File::open(&out_path).unwrap();
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&f)
+            .unwrap();
+        assert!(meta.column_index().is_some());
+        assert!(meta.offset_index().is_some());
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&out_path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut got: Vec<(i8, u32)> = Vec::new();
+        for b in reader {
+            let b = b.unwrap();
+            let t = b.column(0).as_any().downcast_ref::<Int8Array>().unwrap();
+            let s = b.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();
+            for r in 0..b.num_rows() {
+                got.push((t.value(r), s.value(r)));
+            }
+        }
+        assert_eq!(got, vec![(0, 10), (0, 20), (0, 30), (1, 15), (1, 25)]);
+
+        // Gap in seq must fail
+        let bad = RecordBatch::try_new(
+            Arc::clone(&chunk_schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(Int8Array::from(vec![0i8])),
+                Arc::new(UInt32Array::from(vec![2u32])),
+                Arc::new(UInt32Array::from(vec![1u32])),
+                Arc::new(BinaryArray::from(vec![p1_t0.as_slice()])),
+            ],
+        )
+        .unwrap();
+        let bad_stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&chunk_schema),
+            futures::stream::iter(vec![Ok(bad)]),
+        ));
+        let err = collect_variation_chunks_to_parquet(
+            bad_stream,
+            &dir.path().join("bad.parquet"),
+            Arc::clone(&schema),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Out-of-order or missing variation chunk")
+        );
     }
 }

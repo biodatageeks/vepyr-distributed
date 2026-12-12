@@ -78,17 +78,10 @@ pub fn plan_balanced_vcf_partitions(
         None => contig_names.clone(),
     };
 
-    // Preserve VCF header order for indexed contigs so output order matches VEP.
-    let mut ordered_contigs: Vec<String> = contig_names
-        .iter()
-        .filter(|c| indexed_contigs.contains(c))
-        .cloned()
-        .collect();
-    for c in &indexed_contigs {
-        if !ordered_contigs.contains(c) {
-            ordered_contigs.push(c.clone());
-        }
-    }
+    // Preserve tabix/CSI index contig order (= actual VCF file record order),
+    // matching `VcfTableProvider` and sequential VEP output even if `##contig`
+    // header declarations appear in a different order.
+    let mut ordered_contigs: Vec<String> = indexed_contigs;
 
     if let Some(filter) = chrom_filter {
         ordered_contigs.retain(|c| {

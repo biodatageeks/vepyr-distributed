@@ -18,7 +18,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_bio_format_core::metadata::{
@@ -50,6 +50,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
+use crate::TempDirGuard;
 use crate::partitioner::BalancedPartitionSpec;
 
 /// Output schema for `VepAnnotateExec`: pre-formatted VCF body chunks tagged
@@ -64,7 +65,7 @@ pub fn vcf_chunk_schema() -> SchemaRef {
     ]))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VepAnnotateConfig {
     pub vcf_path: String,
     pub cache_dir: String,
@@ -233,26 +234,32 @@ impl ExecutionPlan for VepAnnotateExec {
         let config = self.config.clone();
         let out_schema = vcf_chunk_schema();
 
-        let stream = futures::stream::once(async move {
-            let mut all_batches: Vec<Result<RecordBatch>> = Vec::new();
+        let mut builder = RecordBatchReceiverStreamBuilder::new(out_schema, 4);
+        let tx = builder.tx();
+
+        // Stream each partition's compressed VCF chunks as soon as it finishes
+        // (pipelined delivery, bounded worker RAM, panic propagation, and
+        // clean cancellation if the downstream Arrow Flight consumer drops).
+        builder.spawn(async move {
             for spec in specs {
                 match annotate_one_partition(&config, &spec).await {
                     Ok(batches) => {
                         for b in batches {
-                            all_batches.push(Ok(b));
+                            if tx.send(Ok(b)).await.is_err() {
+                                return Ok(());
+                            }
                         }
                     }
                     Err(e) => {
-                        all_batches.push(Err(e));
-                        break;
+                        let _ = tx.send(Err(e)).await;
+                        return Ok(());
                     }
                 }
             }
-            futures::stream::iter(all_batches)
-        })
-        .flatten();
+            Ok(())
+        });
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
+        Ok(builder.build())
     }
 }
 
@@ -658,6 +665,7 @@ fn restore_input_columns(batch: RecordBatch) -> Result<RecordBatch> {
 /// 30 GB whole-genome VCF!), then replay in exact `(partition_idx, chunk_seq)`
 /// order into `writer` while computing the canonical SHA-256 of uncompressed
 /// VCF body lines.
+#[derive(Debug)]
 pub struct StreamVcfStats {
     pub total_rows: u64,
     pub body_bytes: u64,
@@ -687,18 +695,11 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
     use std::time::Instant;
 
     let t_flight = Instant::now();
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "vepyr_dist_spool_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| DataFusionError::Execution(format!("Failed to create spool dir: {e}")))?;
+    let spool_guard = TempDirGuard::create("vepyr_dist_spool")?;
+    let tmp_dir = spool_guard.path();
 
     let mut part_files: BTreeMap<u32, BufWriter<File>> = BTreeMap::new();
+    let mut expected_seq: BTreeMap<u32, u32> = BTreeMap::new();
     let mut total_rows: u64 = 0;
     let mut total_compressed_bytes: u64 = 0;
 
@@ -709,7 +710,7 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
             .as_any()
             .downcast_ref::<UInt32Array>()
             .ok_or_else(|| DataFusionError::Execution("expected UInt32 partition_idx".into()))?;
-        let _seqs = batch
+        let seqs = batch
             .column(1)
             .as_any()
             .downcast_ref::<UInt32Array>()
@@ -727,6 +728,16 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
 
         for i in 0..batch.num_rows() {
             let pid = pids.value(i);
+            let seq = seqs.value(i);
+            let exp = expected_seq.entry(pid).or_insert(0);
+            if seq != *exp {
+                return Err(DataFusionError::Execution(format!(
+                    "Out-of-order or missing VCF chunk for partition_idx={pid}: expected chunk_seq={}, got {seq}",
+                    *exp
+                )));
+            }
+            *exp += 1;
+
             let comp = bodies.value(i);
             total_rows += rows.value(i);
             total_compressed_bytes += comp.len() as u64;
@@ -801,7 +812,7 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
         }
         let _ = fs::remove_file(&p);
     }
-    let _ = fs::remove_dir_all(&tmp_dir);
+    drop(spool_guard);
     let assemble_s = t_asm.elapsed().as_secs_f64();
 
     Ok(StreamVcfStats {

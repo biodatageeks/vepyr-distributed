@@ -38,5 +38,10 @@ zstd = "0.13"
 log = "0.4"
 env_logger = "0.11"
 
+[dev-dependencies]
+tempfile = "3"
+tokio-stream = { version = "0.1", features = ["net"] }
+noodles-bgzf = "0.36"
+
 [profile.release]
 strip = "symbols"

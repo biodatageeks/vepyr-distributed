@@ -11,6 +11,7 @@
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::{TableProvider, TableType};
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnsemblScanConfig {
     pub raw_cache_root: String,
     pub entity_kind: String,
@@ -82,11 +83,10 @@ pub fn build_local_ensembl_provider(cfg: &EnsemblScanConfig) -> Result<Arc<dyn T
         EnsemblCacheOptions::new(&cfg.raw_cache_root).with_cache_source_type(source_type);
     opts.target_partitions = Some(cfg.total_partitions.max(1));
     opts.preserve_sort_order = Some(cfg.preserve_sort_order);
-    // Allow full intra-chromosome parallelism across the cluster by setting
-    // max_storable_partitions >= total_partitions so `EnsemblCacheTableProvider`
-    // creates all `total_partitions` slots (each worker only executes its own
-    // `partitions_per_task` subset concurrently!).
-    opts.max_storable_partitions = Some(cfg.total_partitions.max(4));
+    // Cap Storable partitions to `total_partitions` so `EnsemblCacheTableProvider`
+    // creates at most `total_partitions` slots (each worker executes its own
+    // `partitions_per_task` subset concurrently).
+    opts.max_storable_partitions = Some(cfg.total_partitions.max(1));
     EnsemblCacheTableProvider::for_entity(kind, opts)
         .map_err(|e| DataFusionError::Execution(format!("EnsemblCacheTableProvider failed: {e}")))
 }
@@ -227,13 +227,31 @@ impl ExecutionPlan for EnsemblCacheScanExec {
                     scanned_plan
                 };
                 let actual_parts = inner_plan.properties().partitioning.partition_count();
+                let stride = cfg.total_partitions.max(1);
                 if global_part >= actual_parts {
                     return Ok(Box::pin(RecordBatchStreamAdapter::new(
                         Arc::clone(&out_schema),
                         futures::stream::empty(),
                     )) as SendableRecordBatchStream);
                 }
-                inner_plan.execute(global_part, local_ctx.task_ctx())
+                let assigned: Vec<usize> = (global_part..actual_parts).step_by(stride).collect();
+                if assigned.len() == 1 {
+                    return inner_plan.execute(assigned[0], local_ctx.task_ctx());
+                }
+                if cfg.preserve_sort_order {
+                    return Err(DataFusionError::Execution(format!(
+                        "EnsemblCacheScanExec preserve_sort_order requires actual_parts ({actual_parts}) <= total_partitions ({stride})"
+                    )));
+                }
+                let mut streams = Vec::with_capacity(assigned.len());
+                for p in assigned {
+                    streams.push(inner_plan.execute(p, local_ctx.task_ctx())?);
+                }
+                let chained = futures::stream::iter(streams).flatten();
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&out_schema),
+                    chained,
+                )) as SendableRecordBatchStream)
             }
             .await;
 
@@ -285,13 +303,13 @@ impl TableProvider for DistributedEnsemblTableProvider {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        // When `chrom_filter` is already pinned on the provider, any `chrom = '...'`
-        // predicate is already satisfied exactly by the underlying Ensembl scan.
+        // When `chrom_filter` is already pinned on the provider, only a
+        // `chrom = '<matching>'` predicate is satisfied exactly by the scan.
         Ok(filters
             .iter()
             .map(|f| {
-                if self.config.chrom_filter.is_some()
-                    && matches!(f, Expr::BinaryExpr(be) if matches!(be.op, datafusion::logical_expr::Operator::Eq) && matches!(be.left.as_ref(), Expr::Column(c) if c.name == "chrom"))
+                if let Some(pinned) = self.config.chrom_filter.as_deref()
+                    && chrom_eq_filter_matches(f, pinned)
                 {
                     TableProviderFilterPushDown::Exact
                 } else {
@@ -325,6 +343,26 @@ pub fn ensembl_scan_desired_task_count_handler(
     let desired = exec.config.desired_tasks.max(1);
     let nz = std::num::NonZeroUsize::new(desired)?;
     Some(Ok(DesiredTaskCountEventResponse::exact(nz, desired as f64)))
+}
+
+pub fn chrom_eq_filter_matches(expr: &Expr, pinned_chrom: &str) -> bool {
+    let expected = pinned_chrom.strip_prefix("chr").unwrap_or(pinned_chrom);
+    let Expr::BinaryExpr(be) = expr else {
+        return false;
+    };
+    if !matches!(be.op, datafusion::logical_expr::Operator::Eq) {
+        return false;
+    }
+    let lit_expr = match (be.left.as_ref(), be.right.as_ref()) {
+        (Expr::Column(c), other) | (other, Expr::Column(c)) if c.name == "chrom" => other,
+        _ => return false,
+    };
+    match lit_expr {
+        Expr::Literal(ScalarValue::Utf8(Some(v)), _)
+        | Expr::Literal(ScalarValue::Utf8View(Some(v)), _)
+        | Expr::Literal(ScalarValue::LargeUtf8(Some(v)), _) => v == expected,
+        _ => false,
+    }
 }
 
 pub fn ensembl_scan_scale_up_leaf_node_handler(

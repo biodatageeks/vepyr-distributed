@@ -15,17 +15,90 @@ use datafusion_distributed::display_plan_ascii;
 use serde_json::json;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use vepyr_distributed::annotate_exec::{
     VepAnnotateConfig, VepAnnotateTableProvider, stream_vcf_chunks_to_writer,
 };
-use vepyr_distributed::build_coordinator_context;
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
+use vepyr_distributed::{TempFileGuard, build_coordinator_context};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Single source of truth for annotation options shared between worker
+/// `options_json` and coordinator `AnnotateVcfConfig` (so CSQ header fields
+/// can never drift from worker execution options).
+#[derive(Debug, Clone)]
+struct AnnotationProfile {
+    everything: bool,
+    hgvs: bool,
+    extended_probes: bool,
+    preserve_record_layout: bool,
+    check_existing: bool,
+    af: bool,
+    af_1kg: bool,
+    af_gnomade: bool,
+    af_gnomadg: bool,
+    max_af: bool,
+    pubmed: bool,
+}
+
+impl AnnotationProfile {
+    fn vep_everything() -> Self {
+        Self {
+            everything: true,
+            hgvs: true,
+            extended_probes: true,
+            preserve_record_layout: true,
+            check_existing: true,
+            af: true,
+            af_1kg: true,
+            af_gnomade: true,
+            af_gnomadg: true,
+            max_af: true,
+            pubmed: true,
+        }
+    }
+
+    fn to_options_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&json!({
+            "everything": self.everything,
+            "hgvs": self.hgvs,
+            "extended_probes": self.extended_probes,
+            "preserve_record_layout": self.preserve_record_layout,
+            "cache_format": "parquet",
+            "check_existing": self.check_existing,
+            "af": self.af,
+            "af_1kg": self.af_1kg,
+            "af_gnomade": self.af_gnomade,
+            "af_gnomadg": self.af_gnomadg,
+            "max_af": self.max_af,
+            "pubmed": self.pubmed,
+        }))
+    }
+
+    fn to_vcf_config(&self, fasta: &str) -> AnnotateVcfConfig {
+        let mut cfg = AnnotateVcfConfig::default();
+        cfg.everything = self.everything;
+        cfg.hgvs = self.hgvs;
+        cfg.extended_probes = self.extended_probes;
+        cfg.reference_fasta_path = Some(fasta.to_string());
+        cfg.preserve_record_layout = self.preserve_record_layout;
+        cfg.colocated = ColocatedOptions {
+            check_existing: self.check_existing,
+            af: self.af,
+            af_1kg: self.af_1kg,
+            af_gnomade: self.af_gnomade,
+            af_gnomadg: self.af_gnomadg,
+            max_af: self.max_af,
+            pubmed: self.pubmed,
+        };
+        cfg
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -53,10 +126,10 @@ enum Command {
         /// Path to reference FASTA (present at same path on workers).
         #[arg(long)]
         fasta: String,
-        /// Output annotated VCF path on coordinator.
+        /// Output annotated VCF path on coordinator (.vcf or .vcf.zst).
         #[arg(long)]
         out: String,
-        /// Total byte-balanced genomic partitions across the cluster (default: 4 * num_workers * local_workers).
+        /// Total byte-balanced genomic partitions across the cluster (default: 4 * num_workers * partitions_per_task).
         #[arg(long)]
         partitions: Option<usize>,
         /// Local `workers` per remote worker node.
@@ -68,6 +141,9 @@ enum Command {
         /// Optional comma-separated chromosome filter (e.g. chr1 or chr22).
         #[arg(long, value_delimiter = ',')]
         chrom: Option<Vec<String>>,
+        /// Overwrite existing output file if present.
+        #[arg(long)]
+        overwrite: bool,
         /// Print the DataFusion Distributed physical plan.
         #[arg(long)]
         show_plan: bool,
@@ -95,6 +171,12 @@ enum Command {
         /// Local scan partitions per worker task.
         #[arg(long, default_value_t = 2)]
         partitions_per_task: usize,
+        /// Optional expected Ensembl cache release version to validate against info.txt/root name.
+        #[arg(long)]
+        cache_version: Option<String>,
+        /// Overwrite existing output Parquet shard if present.
+        #[arg(long)]
+        overwrite: bool,
         /// Print the DataFusion Distributed physical plan.
         #[arg(long)]
         show_plan: bool,
@@ -117,8 +199,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             local_workers,
             partitions_per_task,
             chrom,
+            overwrite,
             show_plan,
         } => {
+            if out.ends_with(".gz") || out.ends_with(".bgz") {
+                return Err(format!(
+                    "Unsupported output extension for '{out}': gzip/BGZF output is not supported directly; \
+                     use '.vcf' (uncompressed) or '.vcf.zst' (zero-recompression zstd passthrough)"
+                )
+                .into());
+            }
+            let out_path = Path::new(&out);
+            if out_path.exists() && !overwrite {
+                return Err(format!(
+                    "Output file '{out}' already exists and --overwrite is not set"
+                )
+                .into());
+            }
+
             let t_total = Instant::now();
             let num_nodes = workers.len().max(1);
             let target_parts = partitions.unwrap_or(num_nodes * partitions_per_task.max(1) * 4);
@@ -148,20 +246,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            let options_json = serde_json::to_string(&json!({
-                "everything": true,
-                "hgvs": true,
-                "extended_probes": true,
-                "preserve_record_layout": true,
-                "cache_format": "parquet",
-                "check_existing": true,
-                "af": true,
-                "af_1kg": true,
-                "af_gnomade": true,
-                "af_gnomadg": true,
-                "max_af": true,
-                "pubmed": true
-            }))?;
+            let profile = AnnotationProfile::vep_everything();
+            let options_json = profile.to_options_json()?;
 
             let ann_cfg = VepAnnotateConfig {
                 vcf_path: vcf.clone(),
@@ -186,7 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            // Prepare output VCF header first
+            // Prepare output VCF header from the same `AnnotationProfile`
             let input_provider =
                 VcfTableProvider::new(vcf.clone(), Some(vec![]), Some(vec![]), None, false)?;
             let raw_lines: Vec<String> = input_provider
@@ -196,27 +282,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
-            let mut vcf_cfg = AnnotateVcfConfig::default();
-            vcf_cfg.everything = true;
-            vcf_cfg.hgvs = true;
-            vcf_cfg.extended_probes = true;
-            vcf_cfg.reference_fasta_path = Some(fasta.clone());
-            vcf_cfg.preserve_record_layout = true;
-            vcf_cfg.colocated = ColocatedOptions {
-                check_existing: true,
-                af: true,
-                af_1kg: true,
-                af_gnomade: true,
-                af_gnomadg: true,
-                max_af: true,
-                pubmed: true,
-            };
-
+            let vcf_cfg = profile.to_vcf_config(&fasta);
             let (header_lines, csq_desc) =
                 annotation_header_lines(raw_lines, &vcf, &cache, Some(&out), &vcf_cfg)?;
 
             let zstd_passthrough = out.ends_with(".zst");
-            let file = File::create(&out)?;
+            let out_tmp = TempFileGuard::sibling_of(out_path);
+            let file = File::create(out_tmp.path())?;
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
             let mut header_buf = Vec::new();
@@ -247,6 +319,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stats = stream_vcf_chunks_to_writer(stream, &mut writer, zstd_passthrough).await?;
             writer.flush()?;
             drop(writer);
+            out_tmp.persist(out_path)?;
+
             let exec_and_write_s = t_exec.elapsed().as_secs_f64();
             let total_s = t_total.elapsed().as_secs_f64();
 
@@ -277,6 +351,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             source_type,
             chrom,
             partitions_per_task,
+            cache_version,
+            overwrite,
             show_plan,
         } => {
             let res = build_distributed_cache_chrom(
@@ -287,6 +363,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &source_type,
                 &chrom,
                 partitions_per_task,
+                cache_version.as_deref(),
+                overwrite,
                 show_plan,
             )
             .await?;
@@ -296,6 +374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "partitions_per_task": partitions_per_task,
                 "entity": res.entity,
                 "chrom": res.chrom,
+                "cache_version": res.cache_version,
                 "rows": res.rows,
                 "file_bytes": res.file_bytes,
                 "warm_pass_s": res.warm_pass_s,

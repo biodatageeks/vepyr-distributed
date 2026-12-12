@@ -15,7 +15,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 )]
 struct Args {
     /// Listen address (host:port) for Arrow Flight gRPC.
-    #[arg(long, default_value = "0.0.0.0:9001")]
+    /// Defaults to loopback (`127.0.0.1:9001`) because Arrow Flight runs without
+    /// built-in TLS or authentication; pass `--listen 0.0.0.0:9001` only inside
+    /// a private firewalled VPC.
+    #[arg(long, default_value = "127.0.0.1:9001")]
     listen: SocketAddr,
 }
 
@@ -23,6 +26,13 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    if !args.listen.ip().is_loopback() {
+        log::warn!(
+            "Binding vepyr-worker to non-loopback address {} without TLS/auth; \
+             deploy only inside an isolated private VPC with firewall rules.",
+            args.listen
+        );
+    }
     log::info!(
         "Starting vepyr-worker (Arrow Flight gRPC) on {}",
         args.listen
