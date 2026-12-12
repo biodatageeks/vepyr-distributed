@@ -31,6 +31,19 @@ pub struct BalancedPartitionSpec {
     pub estimated_bytes: u64,
 }
 
+/// Most partitions a run may use, to keep the coordinator's open file
+/// descriptors and spool buffers bounded.
+pub const MAX_PARTITIONS: usize = 512;
+
+/// Default partition count: two per concurrent stream in the cluster.
+///
+/// Every partition that touches a chromosome loads that chromosome's context
+/// again, so many small partitions waste work. One per stream would avoid most
+/// of that but leaves no room to even out slow regions.
+pub fn default_partition_count(num_workers: usize, partitions_per_task: usize) -> usize {
+    (2 * num_workers.max(1) * partitions_per_task.max(1)).min(MAX_PARTITIONS)
+}
+
 /// Extract ordered contig names and contig lengths from a VCF header, then
 /// split the requested chromosomes (or all indexed contigs) into
 /// `target_partitions` byte-balanced intra-chromosome genomic partitions using
@@ -137,4 +150,18 @@ pub fn plan_balanced_vcf_partitions(
         .collect();
 
     Ok(specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_partition_count_is_two_per_stream_within_the_cli_limit() {
+        assert_eq!(default_partition_count(1, 2), 4);
+        assert_eq!(default_partition_count(4, 2), 16);
+        assert_eq!(default_partition_count(8, 2), 32);
+        assert_eq!(default_partition_count(0, 0), 2);
+        assert_eq!(default_partition_count(1000, 4), MAX_PARTITIONS);
+    }
 }

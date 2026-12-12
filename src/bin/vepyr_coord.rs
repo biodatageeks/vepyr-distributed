@@ -129,7 +129,7 @@ enum Command {
         /// Output annotated VCF path on coordinator (.vcf or .vcf.zst).
         #[arg(long)]
         out: String,
-        /// Total byte-balanced genomic partitions across the cluster (default: 4 * num_workers * partitions_per_task).
+        /// Total byte-balanced genomic partitions across the cluster (default: 2 * num_workers * partitions_per_task).
         #[arg(long)]
         partitions: Option<usize>,
         /// Local `workers` per remote worker node.
@@ -203,6 +203,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             overwrite,
             show_plan,
         } => {
+            use vepyr_distributed::partitioner::{MAX_PARTITIONS, default_partition_count};
+
             if out.ends_with(".gz") || out.ends_with(".bgz") {
                 return Err(format!(
                     "Unsupported output extension for '{out}': gzip/BGZF output is not supported directly; \
@@ -220,11 +222,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let t_total = Instant::now();
             let num_nodes = workers.len().max(1);
-            let target_parts =
-                partitions.unwrap_or_else(|| (num_nodes * partitions_per_task.max(1) * 4).min(512));
-            if target_parts == 0 || target_parts > 512 {
+            let target_parts = partitions
+                .unwrap_or_else(|| default_partition_count(num_nodes, partitions_per_task));
+            if target_parts == 0 || target_parts > MAX_PARTITIONS {
                 return Err(format!(
-                    "--partitions must be between 1 and 512 (got {target_parts}) to keep coordinator open file descriptors and spool buffers bounded"
+                    "--partitions must be between 1 and {MAX_PARTITIONS} (got {target_parts}) to keep coordinator open file descriptors and spool buffers bounded"
                 )
                 .into());
             }
