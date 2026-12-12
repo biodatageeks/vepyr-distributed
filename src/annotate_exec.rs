@@ -237,23 +237,17 @@ impl ExecutionPlan for VepAnnotateExec {
         let mut builder = RecordBatchReceiverStreamBuilder::new(out_schema, 4);
         let tx = builder.tx();
 
-        // Stream each partition's compressed VCF chunks as soon as it finishes
-        // (pipelined delivery, bounded worker RAM, panic propagation, and
-        // clean cancellation if the downstream Arrow Flight consumer drops).
+        // Stream each batch's compressed VCF chunk as soon as `annotate_vep`
+        // produces it (true per-batch pipelining, O(batch) worker RAM, panic
+        // propagation, and clean cancellation on consumer drop).
         builder.spawn(async move {
             for spec in specs {
-                match annotate_one_partition(&config, &spec).await {
-                    Ok(batches) => {
-                        for b in batches {
-                            if tx.send(Ok(b)).await.is_err() {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return Ok(());
-                    }
+                if let Err(e) = annotate_one_partition(&config, &spec, &tx).await {
+                    let _ = tx.send(Err(e)).await;
+                    return Ok(());
+                }
+                if tx.is_closed() {
+                    return Ok(());
                 }
             }
             Ok(())
@@ -367,11 +361,12 @@ pub fn vep_annotate_scale_up_leaf_node_handler(
 
 /// Run `datafusion-bio-function-vep`'s `annotate_vep()` on a remote worker for
 /// one balanced partition spec (exact `regions` filter), format VCF body bytes,
-/// and return Arrow `RecordBatch`es ready for Arrow Flight streaming.
+/// and stream compressed Arrow `RecordBatch` chunks immediately via `tx`.
 async fn annotate_one_partition(
     config: &VepAnnotateConfig,
     spec: &BalancedPartitionSpec,
-) -> Result<Vec<RecordBatch>> {
+    tx: &tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+) -> Result<()> {
     let mut opts: Value = serde_json::from_str(&config.options_json).map_err(|e| {
         DataFusionError::Execution(format!("Invalid options_json in VepAnnotateExec: {e}"))
     })?;
@@ -555,7 +550,6 @@ async fn annotate_one_partition(
     let df = ctx.sql(&sql).await?;
     let mut stream = df.execute_stream().await?;
 
-    let mut out_batches: Vec<RecordBatch> = Vec::new();
     let mut chunk_seq: u32 = 0;
     let out_schema = vcf_chunk_schema();
 
@@ -593,11 +587,13 @@ async fn annotate_one_partition(
                 Arc::new(UInt64Array::from(vec![row_count])),
             ],
         )?;
-        out_batches.push(chunk_batch);
         chunk_seq += 1;
+        if tx.send(Ok(chunk_batch)).await.is_err() {
+            return Ok(());
+        }
     }
 
-    Ok(out_batches)
+    Ok(())
 }
 
 /// Restore original VCF input column names (if `annotate_vep()` prefixed a

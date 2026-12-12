@@ -92,19 +92,30 @@ run_cache_rep() {
       --overwrite)
     SHARD=\$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])[\"output_path\"])' \"\$JSON\")
     HASH_JSON=\$(python3 /data/bin/verify_parquet_hash.py \"\$SHARD\" '$entity')
+    REF_SHARD=\"/data/cache_v011_chr1_22/${entity}/chr${chrom}.parquet\"
+    REF_HASH=\"\"
+    if [ -f \"\$REF_SHARD\" ]; then
+      REF_HASH=\$(python3 /data/bin/verify_parquet_hash.py \"\$REF_SHARD\" '$entity' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"content_sha256\"])')
+    fi
     rm -rf '$out_dir'
     python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 h = json.loads(sys.argv[5])
+ref = sys.argv[6]
 d[\"bench_tag\"] = sys.argv[2]
 d[\"M\"] = int(sys.argv[3])
 d[\"rep\"] = int(sys.argv[4])
 d[\"verified_content_sha256\"] = h[\"content_sha256\"]
 d[\"verified_is_sorted\"] = h[\"is_sorted\"]
 d[\"verified_row_groups\"] = h[\"row_groups\"]
+if ref:
+    d[\"ref_single_node_sha256\"] = ref
+    d[\"matches_single_node\"] = (h[\"content_sha256\"] == ref)
+    if not d[\"matches_single_node\"]:
+        sys.exit(f\"HASH MISMATCH vs single-node: got {h[\x27content_sha256\x27]} expected {ref}\")
 print(\"RESULT_JSON:\" + json.dumps(d))
-' \"\$JSON\" '$tag' '$M' '$rep' \"\$HASH_JSON\"
+' \"\$JSON\" '$tag' '$M' '$rep' \"\$HASH_JSON\" \"\$REF_HASH\"
   ")
   local line
   line=$(echo "$raw" | grep '^RESULT_JSON:' | tail -n 1 | sed 's/^RESULT_JSON://')

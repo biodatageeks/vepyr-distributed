@@ -432,6 +432,15 @@ pub async fn build_distributed_cache_chrom(
                 if let Some(w) = writer {
                     w.finish()?;
                     tmp_guard.persist(&shard_path)?;
+                } else if shard_path.exists() {
+                    // 0-row rebuild with overwrite=true: remove any prior shard
+                    // atomically only after the distributed scan succeeded.
+                    std::fs::remove_file(&shard_path).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to remove stale shard '{}' after 0-row rebuild: {e}",
+                            shard_path.display()
+                        ))
+                    })?;
                 }
                 rows_written
             } else {
@@ -468,6 +477,13 @@ pub async fn build_distributed_cache_chrom(
                 if let Some(w) = writer {
                     w.finish()?;
                     tmp_guard.persist(&shard_path)?;
+                } else if shard_path.exists() {
+                    std::fs::remove_file(&shard_path).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to remove stale shard '{}' after 0-row rebuild: {e}",
+                            shard_path.display()
+                        ))
+                    })?;
                 }
                 rows_written
             }

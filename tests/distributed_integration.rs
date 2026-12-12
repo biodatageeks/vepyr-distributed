@@ -2,20 +2,34 @@
 //! `vepyr-distributed` comparing distributed execution against upstream
 //! single-node `datafusion-bio-function-vep`.
 
-use arrow::array::RecordBatch;
-use datafusion_bio_format_ensembl_cache::{CacheSourceType, VEP_CACHE_VERSION_METADATA_KEY};
-use datafusion_bio_function_vep::cache::build::{CacheBuildOptions, build_parquet_variation_chrom};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_bio_format_ensembl_cache::{
+    CacheSourceType, EnsemblEntityKind, VEP_CACHE_VERSION_METADATA_KEY,
+};
+use datafusion_bio_format_vcf::serializer::batch_to_vcf_lines_for_file_format;
+use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
+use datafusion_bio_function_vep::cache::build::{
+    CacheBuildOptions, build_parquet_context_entity_chrom, build_parquet_variation_chrom,
+};
+use datafusion_bio_function_vep::register_vep_functions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
+use vepyr_distributed::annotate_exec::{
+    VepAnnotateConfig, VepAnnotateTableProvider, stream_vcf_chunks_to_writer,
+};
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
+use vepyr_distributed::partitioner::{BalancedPartitionSpec, RegionRange};
 use vepyr_distributed::{build_coordinator_context, build_worker};
 
 async fn spawn_localhost_worker() -> (String, tokio::task::JoinHandle<()>) {
@@ -265,6 +279,390 @@ async fn two_worker_variation_build_matches_single_node_and_respects_cache_versi
         .unwrap()
         .value(0);
     assert_eq!(cnt22, 2_500);
+
+    h1.abort();
+    h2.abort();
+}
+
+fn fixture_vep115_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vep_115_chr22")
+}
+
+fn extract_str(batch: &RecordBatch, col_name: &str, row: usize) -> String {
+    let idx = batch.schema().index_of(col_name).unwrap();
+    let col = batch.column(idx);
+    if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+        a.value(row).to_string()
+    } else if let Some(a) = col.as_any().downcast_ref::<arrow::array::StringViewArray>() {
+        a.value(row).to_string()
+    } else {
+        panic!(
+            "unexpected string type for {col_name}: {:?}",
+            col.data_type()
+        );
+    }
+}
+
+fn extract_i64(batch: &RecordBatch, col_name: &str, row: usize) -> i64 {
+    let idx = batch.schema().index_of(col_name).unwrap();
+    let casted = arrow::compute::cast(
+        batch.column(idx).as_ref(),
+        &arrow::datatypes::DataType::Int64,
+    )
+    .unwrap();
+    casted
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(row)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_context_entities_match_single_node_order_and_writer_properties() {
+    let fixture = fixture_vep115_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dist_out = tmp.path().join("dist_out");
+    let single_out = tmp.path().join("single_out");
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    let single_opts = CacheBuildOptions {
+        cache_root: fixture.to_str().unwrap().to_string(),
+        output_dir: single_out.to_str().unwrap().to_string(),
+        partitions: 2,
+        cache_source_type: CacheSourceType::Ensembl,
+        cache_version: "115".to_string(),
+        overwrite: true,
+        chrom_filter: Some(vec!["22".to_string()]),
+    };
+
+    for (entity, kind, sort_first) in [
+        ("regulatory", EnsemblEntityKind::RegulatoryFeature, "chrom"),
+        ("exon", EnsemblEntityKind::Exon, "transcript_id"),
+        ("transcript", EnsemblEntityKind::Transcript, "chrom"),
+    ] {
+        let dist_res = build_distributed_cache_chrom(
+            &workers,
+            fixture.to_str().unwrap(),
+            dist_out.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            2,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(dist_res.rows > 0, "{entity} should produce > 0 rows");
+        assert_eq!(dist_res.cache_version, "115");
+
+        let single_entry = build_parquet_context_entity_chrom(&single_opts, kind, "22")
+            .await
+            .unwrap();
+        assert_eq!(dist_res.rows, single_entry.rows);
+
+        let dist_path = dist_out.join(entity).join("chr22.parquet");
+        let single_path = single_out.join(entity).join("chr22.parquet");
+
+        // Verify ContextParquetShardWriter properties: NO false sorting_columns metadata
+        let dist_meta = ParquetMetaDataReader::new()
+            .parse_and_finish(&File::open(&dist_path).unwrap())
+            .unwrap();
+        for rg in dist_meta.row_groups() {
+            assert!(
+                rg.sorting_columns().is_none(),
+                "{entity} must use ContextParquetShardWriter without declared sorting_columns"
+            );
+        }
+
+        let dist_builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&dist_path).unwrap()).unwrap();
+        let single_builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&single_path).unwrap()).unwrap();
+        assert_eq!(
+            dist_builder
+                .schema()
+                .metadata()
+                .get(VEP_CACHE_VERSION_METADATA_KEY)
+                .map(String::as_str),
+            Some("115")
+        );
+        assert_eq!(dist_builder.schema(), single_builder.schema());
+
+        let dist_batch = concat_batches(&read_all_batches(&dist_path));
+        let single_batch = concat_batches(&read_all_batches(&single_path));
+        assert_eq!(dist_batch.num_rows(), single_batch.num_rows());
+
+        // Verify physical monotonic sort order matching upstream `build_export_query`
+        let mut prev: Option<(String, i64)> = None;
+        for r in 0..dist_batch.num_rows() {
+            let key = (
+                extract_str(&dist_batch, sort_first, r),
+                extract_i64(&dist_batch, "start", r),
+            );
+            if let Some(ref p) = prev {
+                assert!(
+                    &key >= p,
+                    "{entity} row {r} out of order: {:?} < {:?}",
+                    key,
+                    p
+                );
+            }
+            prev = Some(key);
+        }
+
+        // Compare full table content sorted by unique key (independent of equal-start tie-break)
+        let row_key = |b: &RecordBatch, r: usize| -> String {
+            match entity {
+                "transcript" => extract_str(b, "stable_id", r),
+                "exon" => format!(
+                    "{}:{}",
+                    extract_str(b, "transcript_id", r),
+                    extract_i64(b, "exon_number", r)
+                ),
+                _ => format!(
+                    "{}:{}:{}",
+                    extract_i64(b, "start", r),
+                    extract_i64(b, "end", r),
+                    extract_str(b, "stable_id", r)
+                ),
+            }
+        };
+        let mut dist_keys: Vec<String> = (0..dist_batch.num_rows())
+            .map(|r| row_key(&dist_batch, r))
+            .collect();
+        let mut single_keys: Vec<String> = (0..single_batch.num_rows())
+            .map(|r| row_key(&single_batch, r))
+            .collect();
+        dist_keys.sort();
+        single_keys.sort();
+        assert_eq!(dist_keys, single_keys, "{entity} unique row keys differ");
+
+        // For transcript, also verify deterministic transcript_uid values match single-node
+        if entity == "transcript" {
+            let to_uid_map = |b: &RecordBatch| {
+                let uid_idx = b.schema().index_of("transcript_uid").unwrap();
+                let uids = b
+                    .column(uid_idx)
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt32Array>()
+                    .unwrap();
+                let mut map = std::collections::BTreeMap::new();
+                for r in 0..b.num_rows() {
+                    map.insert(extract_str(b, "stable_id", r), uids.value(r));
+                }
+                map
+            };
+            assert_eq!(to_uid_map(&dist_batch), to_uid_map(&single_batch));
+        }
+    }
+
+    // Verify 0-row context rebuild with --overwrite removes any pre-existing stale shard
+    let empty_raw = tmp.path().join("empty_raw");
+    fs::create_dir_all(empty_raw.join("22")).unwrap();
+    fs::write(
+        empty_raw.join("info.txt"),
+        "species\thomo_sapiens\nassembly\tGRCh38\ncache_version\t115\nserialiser_type\tstorable\n",
+    )
+    .unwrap();
+    {
+        // Network-order empty Perl Storable hash (0 features)
+        let f = File::create(empty_raw.join("22/1-1000000_reg.gz")).unwrap();
+        let mut enc = noodles_bgzf::Writer::new(f);
+        enc.write_all(b"pst0\x05\x0b\x03\x00\x00\x00\x00").unwrap();
+        enc.finish().unwrap();
+    }
+    let stale_shard = dist_out.join("regulatory/chr22.parquet");
+    assert!(stale_shard.exists());
+    let empty_res = build_distributed_cache_chrom(
+        &workers,
+        empty_raw.to_str().unwrap(),
+        dist_out.to_str().unwrap(),
+        "regulatory",
+        "ensembl",
+        "22",
+        2,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_res.rows, 0);
+    assert!(
+        !stale_shard.exists(),
+        "0-row rebuild with overwrite=true must remove stale shard"
+    );
+
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2() {
+    let fixture = fixture_vep115_dir();
+    let vcf_path = fixture.join("test_chr22.vcf.gz");
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("parquet_cache");
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    // Build all 4 entities for chr22 using the distributed builder itself
+    for entity in ["transcript", "exon", "regulatory", "variation"] {
+        build_distributed_cache_chrom(
+            &workers,
+            fixture.to_str().unwrap(),
+            cache_dir.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            2,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    let options_json = serde_json::to_string(&json!({
+        "cache_format": "parquet",
+        "check_existing": true,
+        "preserve_record_layout": true,
+        "hgvs": false,
+        "everything": false
+    }))
+    .unwrap();
+
+    // 1. Single-node upstream `annotate_vep()` reference output
+    let single_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    register_vep_functions(&single_ctx);
+    let provider = VcfTableProvider::new(
+        vcf_path.to_str().unwrap().to_string(),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap()
+    .with_record_layout()
+    .unwrap();
+    single_ctx
+        .register_table("vcf", Arc::new(provider))
+        .unwrap();
+    let escaped_cache = cache_dir.to_str().unwrap().replace('\'', "''");
+    let escaped_opts = options_json.replace('\'', "''");
+    let single_df = single_ctx
+        .sql(&format!(
+            "SELECT chrom, start, \"end\", id, ref, alt, qual, filter, \
+             \"_vcf_raw_info\", \"_vcf_info_keys\", \"_vcf_format_keys\", \"CSQ\" \
+             FROM annotate_vep('vcf', '{escaped_cache}', 'parquet', '{escaped_opts}')"
+        ))
+        .await
+        .unwrap();
+    let single_batches = single_df.collect().await.unwrap();
+    let mut ref_bytes = Vec::new();
+    let mut ref_rows = 0u64;
+    for b in &single_batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
+        ref_rows += b.num_rows() as u64;
+        let lines =
+            batch_to_vcf_lines_for_file_format(b, &["CSQ".to_string()], &[], &[], false, "VCFv4.2")
+                .unwrap();
+        for l in lines {
+            ref_bytes.extend_from_slice(l.line.as_bytes());
+            ref_bytes.push(b'\n');
+        }
+    }
+    let ref_sha = hex::encode(Sha256::digest(&ref_bytes));
+    assert_eq!(ref_rows, 25);
+
+    // 2. Distributed 2-worker annotation split into 4 explicit intra-chromosome
+    //    intervals, tested with BOTH `local_workers = 1` AND `local_workers = 2`!
+    let specs = vec![
+        BalancedPartitionSpec {
+            partition_idx: 0,
+            regions: vec![RegionRange {
+                chrom: "chr22".to_string(),
+                start: Some(15_000_000),
+                end: Some(15_000_899),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 1,
+            regions: vec![RegionRange {
+                chrom: "chr22".to_string(),
+                start: Some(15_000_900),
+                end: Some(15_003_999),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 2,
+            regions: vec![RegionRange {
+                chrom: "chr22".to_string(),
+                start: Some(15_004_000),
+                end: Some(15_550_000),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 3,
+            regions: vec![RegionRange {
+                chrom: "chr22".to_string(),
+                start: Some(15_550_001),
+                end: Some(16_000_000),
+            }],
+            estimated_bytes: 100,
+        },
+    ];
+
+    for local_workers in [1usize, 2usize] {
+        let ann_cfg = VepAnnotateConfig {
+            vcf_path: vcf_path.to_str().unwrap().to_string(),
+            cache_dir: cache_dir.to_str().unwrap().to_string(),
+            fasta_path: None,
+            options_json: options_json.clone(),
+            local_workers,
+            desired_tasks: 2,
+            partitions_per_task: 2,
+        };
+        let ctx = build_coordinator_context(&workers, 2).unwrap();
+        ctx.register_table(
+            "vep_dist",
+            Arc::new(VepAnnotateTableProvider::new(ann_cfg, specs.clone())),
+        )
+        .unwrap();
+        let plan = ctx
+            .sql("SELECT * FROM vep_dist")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx()).unwrap();
+        let mut dist_bytes = Vec::new();
+        let stats = stream_vcf_chunks_to_writer(stream, &mut dist_bytes, false)
+            .await
+            .unwrap();
+        assert_eq!(stats.total_rows, ref_rows);
+        assert_eq!(
+            stats.body_sha256.as_deref(),
+            Some(ref_sha.as_str()),
+            "distributed annotation with local_workers={local_workers} must match single-node SHA-256 bit-for-bit"
+        );
+        assert_eq!(dist_bytes, ref_bytes);
+    }
 
     h1.abort();
     h2.abort();
