@@ -96,6 +96,8 @@ run_cache_rep() {
     REF_HASH=\"\"
     if [ -f \"\$REF_SHARD\" ]; then
       REF_HASH=\$(python3 /data/bin/verify_parquet_hash.py \"\$REF_SHARD\" '$entity' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"content_sha256\"])')
+    else
+      echo \"WARNING: Reference single-node shard not found at \$REF_SHARD; skipping single-node hash comparison\" >&2
     fi
     rm -rf '$out_dir'
     python3 -c '

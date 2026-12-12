@@ -29,7 +29,9 @@ use vepyr_distributed::annotate_exec::{
 };
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
-use vepyr_distributed::partitioner::{BalancedPartitionSpec, RegionRange};
+use vepyr_distributed::partitioner::{
+    BalancedPartitionSpec, RegionRange, plan_balanced_vcf_partitions,
+};
 use vepyr_distributed::{build_coordinator_context, build_worker};
 
 async fn spawn_localhost_worker() -> (String, tokio::task::JoinHandle<()>) {
@@ -317,10 +319,46 @@ fn extract_i64(batch: &RecordBatch, col_name: &str, row: usize) -> i64 {
         .value(row)
 }
 
+fn sort_batch_by_keys(batch: &RecordBatch, keys: &[String]) -> RecordBatch {
+    let mut order: Vec<usize> = (0..batch.num_rows()).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    let indices =
+        arrow::array::UInt32Array::from(order.into_iter().map(|i| i as u32).collect::<Vec<u32>>());
+    let cols: Vec<Arc<dyn Array>> = batch
+        .columns()
+        .iter()
+        .map(|c| arrow::compute::take(c.as_ref(), &indices, None).unwrap())
+        .collect();
+    RecordBatch::try_new(batch.schema(), cols).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_worker_context_entities_match_single_node_order_and_writer_properties() {
     let fixture = fixture_vep115_dir();
     let tmp = tempfile::tempdir().unwrap();
+    // Stage a 2-region raw cache containing BOTH `15000001-16000000.gz` and a
+    // duplicate `16000001-17000000.gz` so every transcript/exon spans two
+    // 1 Mb region files, exercising full cross-file `NetworkShuffleExec`
+    // hash deduplication and upstream tie-breaker selection.
+    let multi_raw = tmp.path().join("raw_multi_region");
+    fs::create_dir_all(multi_raw.join("22")).unwrap();
+    fs::copy(fixture.join("info.txt"), multi_raw.join("info.txt")).unwrap();
+    fs::copy(
+        fixture.join("22/15000001-16000000.gz"),
+        multi_raw.join("22/15000001-16000000.gz"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture.join("22/15000001-16000000.gz"),
+        multi_raw.join("22/16000001-17000000.gz"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture.join("22/15000001-16000000_reg.gz"),
+        multi_raw.join("22/15000001-16000000_reg.gz"),
+    )
+    .unwrap();
+
     let dist_out = tmp.path().join("dist_out");
     let single_out = tmp.path().join("single_out");
 
@@ -329,7 +367,7 @@ async fn two_worker_context_entities_match_single_node_order_and_writer_properti
     let workers = vec![w1_url, w2_url];
 
     let single_opts = CacheBuildOptions {
-        cache_root: fixture.to_str().unwrap().to_string(),
+        cache_root: multi_raw.to_str().unwrap().to_string(),
         output_dir: single_out.to_str().unwrap().to_string(),
         partitions: 2,
         cache_source_type: CacheSourceType::Ensembl,
@@ -345,7 +383,7 @@ async fn two_worker_context_entities_match_single_node_order_and_writer_properti
     ] {
         let dist_res = build_distributed_cache_chrom(
             &workers,
-            fixture.to_str().unwrap(),
+            multi_raw.to_str().unwrap(),
             dist_out.to_str().unwrap(),
             entity,
             "ensembl",
@@ -432,33 +470,18 @@ async fn two_worker_context_entities_match_single_node_order_and_writer_properti
                 ),
             }
         };
-        let mut dist_keys: Vec<String> = (0..dist_batch.num_rows())
+        let dist_keys: Vec<String> = (0..dist_batch.num_rows())
             .map(|r| row_key(&dist_batch, r))
             .collect();
-        let mut single_keys: Vec<String> = (0..single_batch.num_rows())
+        let single_keys: Vec<String> = (0..single_batch.num_rows())
             .map(|r| row_key(&single_batch, r))
             .collect();
-        dist_keys.sort();
-        single_keys.sort();
-        assert_eq!(dist_keys, single_keys, "{entity} unique row keys differ");
-
-        // For transcript, also verify deterministic transcript_uid values match single-node
-        if entity == "transcript" {
-            let to_uid_map = |b: &RecordBatch| {
-                let uid_idx = b.schema().index_of("transcript_uid").unwrap();
-                let uids = b
-                    .column(uid_idx)
-                    .as_any()
-                    .downcast_ref::<arrow::array::UInt32Array>()
-                    .unwrap();
-                let mut map = std::collections::BTreeMap::new();
-                for r in 0..b.num_rows() {
-                    map.insert(extract_str(b, "stable_id", r), uids.value(r));
-                }
-                map
-            };
-            assert_eq!(to_uid_map(&dist_batch), to_uid_map(&single_batch));
-        }
+        let dist_sorted = sort_batch_by_keys(&dist_batch, &dist_keys);
+        let single_sorted = sort_batch_by_keys(&single_batch, &single_keys);
+        assert_eq!(
+            dist_sorted, single_sorted,
+            "{entity} full-row content (all columns) must match single-node after cross-file deduplication"
+        );
     }
 
     // Verify 0-row context rebuild with --overwrite removes any pre-existing stale shard
@@ -586,9 +609,17 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
     let ref_sha = hex::encode(Sha256::digest(&ref_bytes));
     assert_eq!(ref_rows, 25);
 
-    // 2. Distributed 2-worker annotation split into 4 explicit intra-chromosome
-    //    intervals, tested with BOTH `local_workers = 1` AND `local_workers = 2`!
-    let specs = vec![
+    // Exercise `plan_balanced_vcf_partitions` directly on the real indexed `.vcf.gz` + `.tbi`
+    let planned_specs =
+        plan_balanced_vcf_partitions(vcf_path.to_str().unwrap(), 4, Some(&["chr22".to_string()]))
+            .unwrap();
+    assert!(!planned_specs.is_empty());
+
+    // 2. Distributed 2-worker annotation tested with BOTH:
+    //    - `plan_balanced_vcf_partitions` output from `.tbi`, and
+    //    - 4 explicit intra-chromosome boundary-splitting intervals,
+    //    under BOTH `local_workers = 1` AND `local_workers = 2`!
+    let boundary_specs = vec![
         BalancedPartitionSpec {
             partition_idx: 0,
             regions: vec![RegionRange {
@@ -627,41 +658,46 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         },
     ];
 
-    for local_workers in [1usize, 2usize] {
-        let ann_cfg = VepAnnotateConfig {
-            vcf_path: vcf_path.to_str().unwrap().to_string(),
-            cache_dir: cache_dir.to_str().unwrap().to_string(),
-            fasta_path: None,
-            options_json: options_json.clone(),
-            local_workers,
-            desired_tasks: 2,
-            partitions_per_task: 2,
-        };
-        let ctx = build_coordinator_context(&workers, 2).unwrap();
-        ctx.register_table(
-            "vep_dist",
-            Arc::new(VepAnnotateTableProvider::new(ann_cfg, specs.clone())),
-        )
-        .unwrap();
-        let plan = ctx
-            .sql("SELECT * FROM vep_dist")
-            .await
-            .unwrap()
-            .create_physical_plan()
-            .await
+    for (label, specs) in [
+        ("tbi_planned", planned_specs),
+        ("explicit_4_part", boundary_specs),
+    ] {
+        for local_workers in [1usize, 2usize] {
+            let ann_cfg = VepAnnotateConfig {
+                vcf_path: vcf_path.to_str().unwrap().to_string(),
+                cache_dir: cache_dir.to_str().unwrap().to_string(),
+                fasta_path: None,
+                options_json: options_json.clone(),
+                local_workers,
+                desired_tasks: 2,
+                partitions_per_task: 2,
+            };
+            let ctx = build_coordinator_context(&workers, 2).unwrap();
+            ctx.register_table(
+                "vep_dist",
+                Arc::new(VepAnnotateTableProvider::new(ann_cfg, specs.clone())),
+            )
             .unwrap();
-        let stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx()).unwrap();
-        let mut dist_bytes = Vec::new();
-        let stats = stream_vcf_chunks_to_writer(stream, &mut dist_bytes, false)
-            .await
-            .unwrap();
-        assert_eq!(stats.total_rows, ref_rows);
-        assert_eq!(
-            stats.body_sha256.as_deref(),
-            Some(ref_sha.as_str()),
-            "distributed annotation with local_workers={local_workers} must match single-node SHA-256 bit-for-bit"
-        );
-        assert_eq!(dist_bytes, ref_bytes);
+            let plan = ctx
+                .sql("SELECT * FROM vep_dist")
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx()).unwrap();
+            let mut dist_bytes = Vec::new();
+            let stats = stream_vcf_chunks_to_writer(stream, &mut dist_bytes, false)
+                .await
+                .unwrap();
+            assert_eq!(stats.total_rows, ref_rows);
+            assert_eq!(
+                stats.body_sha256.as_deref(),
+                Some(ref_sha.as_str()),
+                "distributed annotation ({label}, local_workers={local_workers}) must match single-node SHA-256 bit-for-bit"
+            );
+            assert_eq!(dist_bytes, ref_bytes);
+        }
     }
 
     h1.abort();
