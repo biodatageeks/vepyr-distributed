@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/biodatageeks/vepyr-distributed/actions/workflows/ci.yml/badge.svg)](https://github.com/biodatageeks/vepyr-distributed/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
 [![DataFusion](https://img.shields.io/badge/DataFusion-55.2-blue.svg)](https://datafusion.apache.org/)
 [![DataFusion Distributed](https://img.shields.io/badge/DataFusion%20Distributed-5.0-24B064.svg)](https://datafusion-contrib.github.io/datafusion-distributed/)
 
@@ -186,7 +186,7 @@ cargo doc --no-deps --open
 
 ## Requirements
 
-- Rust 1.94.0 or later (Edition 2024)
+- Rust 1.95.0 or later (Edition 2024; required by `datafusion-distributed v5.0.0` `if let` match guards)
 - Git (for building upstream crates pinned by git tag)
 
 ## Related Projects
