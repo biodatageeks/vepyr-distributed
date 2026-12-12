@@ -14,6 +14,7 @@ use crate::annotate_exec::VepAnnotateExec;
 use crate::cache_scan_exec::EnsemblCacheScanExec;
 use crate::variation_build_exec::VepVariationBuildExec;
 
+const CURRENT_PROTOCOL_VERSION: u32 = 1;
 const TAG_VEP_ANNOTATE: u32 = 1;
 const TAG_ENSEMBL_SCAN: u32 = 2;
 const TAG_VARIATION_BUILD: u32 = 3;
@@ -24,12 +25,26 @@ struct VepExtensionEnvelope {
     kind: u32,
     #[prost(bytes, tag = "2")]
     payload: Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    protocol_version: u32,
 }
 
 /// Extension codec registered on both coordinator and remote workers via
 /// `DistributedExt::with_distributed_user_codec`.
 #[derive(Debug, Default, Clone)]
 pub struct VepDistributedCodec;
+
+fn decode_envelope(buf: &[u8]) -> Result<VepExtensionEnvelope> {
+    let env = VepExtensionEnvelope::decode(buf)
+        .map_err(|e| proto_error(format!("Failed to decode VepExtensionEnvelope: {e}")))?;
+    if env.protocol_version != CURRENT_PROTOCOL_VERSION {
+        return Err(proto_error(format!(
+            "VepExtensionEnvelope protocol_version mismatch: worker expects {}, got {} (upgrade coordinator/worker to matching versions)",
+            CURRENT_PROTOCOL_VERSION, env.protocol_version
+        )));
+    }
+    Ok(env)
+}
 
 impl PhysicalExtensionCodec for VepDistributedCodec {
     fn try_decode(
@@ -45,8 +60,7 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
                 inputs.len()
             );
         }
-        let env = VepExtensionEnvelope::decode(buf)
-            .map_err(|e| proto_error(format!("Failed to decode VepExtensionEnvelope: {e}")))?;
+        let env = decode_envelope(buf)?;
         match env.kind {
             TAG_VEP_ANNOTATE => VepAnnotateExec::decode_payload(&env.payload),
             TAG_ENSEMBL_SCAN => EnsemblCacheScanExec::decode_payload(&env.payload),
@@ -67,16 +81,19 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
             VepExtensionEnvelope {
                 kind: TAG_VEP_ANNOTATE,
                 payload: ann.encode_payload()?,
+                protocol_version: CURRENT_PROTOCOL_VERSION,
             }
         } else if let Some(scan) = node.downcast_ref::<EnsemblCacheScanExec>() {
             VepExtensionEnvelope {
                 kind: TAG_ENSEMBL_SCAN,
                 payload: scan.encode_payload()?,
+                protocol_version: CURRENT_PROTOCOL_VERSION,
             }
         } else if let Some(vbuild) = node.downcast_ref::<VepVariationBuildExec>() {
             VepExtensionEnvelope {
                 kind: TAG_VARIATION_BUILD,
                 payload: vbuild.encode_payload()?,
+                protocol_version: CURRENT_PROTOCOL_VERSION,
             }
         } else {
             return Err(proto_error(format!(
@@ -86,5 +103,24 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
         };
         env.encode(buf)
             .map_err(|e| proto_error(format!("Failed to encode VepExtensionEnvelope: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mismatched_protocol_version() {
+        let env = VepExtensionEnvelope {
+            kind: TAG_VEP_ANNOTATE,
+            payload: vec![],
+            protocol_version: CURRENT_PROTOCOL_VERSION + 1,
+        };
+        let mut buf = Vec::new();
+        env.encode(&mut buf).unwrap();
+
+        let err = decode_envelope(&buf).unwrap_err();
+        assert!(err.to_string().contains("protocol_version mismatch"));
     }
 }

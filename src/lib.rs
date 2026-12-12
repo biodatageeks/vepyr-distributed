@@ -263,8 +263,9 @@ mod tests {
         let encoded = compress_warm_starts(&warm).unwrap();
         let decoded = decompress_warm_starts(&encoded).unwrap();
         assert_eq!(decoded.len(), warm.len());
+        assert!(decoded.windows(2).all(|w| w[0] < w[1]));
         for p in warm {
-            assert!(decoded.contains(&p));
+            assert!(decoded.binary_search(&p).is_ok());
         }
     }
 
@@ -363,6 +364,7 @@ mod tests {
             raw_cache_root: dir.path().to_str().unwrap().to_string(),
             entity_kind: "variation".to_string(),
             cache_source_type: "merged".to_string(),
+            expected_cache_version: Some("115".to_string()),
             chrom_filter: Some("22".to_string()),
             desired_tasks: 2,
             partitions_per_task: 2,
@@ -434,6 +436,27 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, (0..11u32).collect::<Vec<_>>());
 
+        // Re-scaling an already-scaled node (whose `all_partitions` is empty)
+        // must still preserve every partition without silently dropping them!
+        let rescaled = vep_annotate_scale_up_leaf_node_handler(ScaleUpLeafNodeEvent {
+            plan: &resp.plan,
+            task_count: 2,
+            session_config: &session_cfg,
+        })
+        .expect("handler matched on already-scaled node")
+        .unwrap();
+        let rescaled_exec = rescaled
+            .plan
+            .downcast_ref::<VepAnnotateExec>()
+            .expect("VepAnnotateExec");
+        let mut reseen: Vec<u32> = rescaled_exec
+            .tasks
+            .iter()
+            .flat_map(|slots| slots.iter().flat_map(|s| s.iter().map(|p| p.partition_idx)))
+            .collect();
+        reseen.sort_unstable();
+        assert_eq!(reseen, (0..11u32).collect::<Vec<_>>());
+
         // Check EnsemblCacheScanExec and VepVariationBuildExec scale-up handlers
         let scan_schema = Arc::new(Schema::new(vec![Field::new(
             "chrom",
@@ -445,6 +468,7 @@ mod tests {
                 raw_cache_root: "/raw".into(),
                 entity_kind: "exon".into(),
                 cache_source_type: "merged".into(),
+                expected_cache_version: Some("116".into()),
                 chrom_filter: Some("1".into()),
                 desired_tasks: 1,
                 partitions_per_task: 2,

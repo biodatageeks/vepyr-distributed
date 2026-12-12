@@ -66,6 +66,7 @@ pub fn vcf_chunk_schema() -> SchemaRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VepAnnotateConfig {
     pub vcf_path: String,
     pub cache_dir: String,
@@ -230,7 +231,15 @@ impl ExecutionPlan for VepAnnotateExec {
                 self.tasks.len()
             ))
         })?;
-        let specs = task_slots.get(partition).cloned().unwrap_or_default();
+        let specs = task_slots
+            .get(partition)
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "VepAnnotateExec partition {partition} out of range for task {task_idx} (slots={})",
+                    task_slots.len()
+                ))
+            })?
+            .clone();
         let config = self.config.clone();
         let out_schema = vcf_chunk_schema();
 
@@ -322,7 +331,16 @@ pub fn vep_annotate_scale_up_leaf_node_handler(
     let mut per_task_specs: Vec<Vec<BalancedPartitionSpec>> =
         (0..task_count).map(|_| Vec::new()).collect();
 
-    let mut sorted = exec.all_partitions.clone();
+    let mut sorted = if !exec.all_partitions.is_empty() {
+        exec.all_partitions.clone()
+    } else {
+        // Fallback when re-scaling an already-scaled or decoded node whose
+        // `all_partitions` was cleared; never silently drop scheduled partitions.
+        exec.tasks
+            .iter()
+            .flat_map(|slots| slots.iter().flat_map(|slot| slot.iter().cloned()))
+            .collect()
+    };
     sorted.sort_by_key(|a| std::cmp::Reverse(a.estimated_bytes));
 
     for spec in sorted {
@@ -403,10 +421,26 @@ async fn annotate_one_partition(
     let ctx = SessionContext::new_with_config(local_cfg);
     register_vep_functions(&ctx);
 
+    let preserve_record_layout = opts
+        .get("preserve_record_layout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let vcf_provider = VcfTableProvider::new(config.vcf_path.clone(), None, None, None, false)?;
     let vcf_provider = match vcf_provider.with_record_layout() {
         Ok(p) => p,
-        Err(_) => VcfTableProvider::new(config.vcf_path.clone(), None, None, None, false)?,
+        Err(e) if preserve_record_layout => {
+            return Err(DataFusionError::Execution(format!(
+                "Failed to enable preserve_record_layout on '{}': {e}",
+                config.vcf_path
+            )));
+        }
+        Err(e) => {
+            log::warn!(
+                "with_record_layout() unavailable for '{}' ({e}); falling back to standard VCF layout",
+                config.vcf_path
+            );
+            VcfTableProvider::new(config.vcf_path.clone(), None, None, None, false)?
+        }
     };
     let vcf_schema = vcf_provider.schema();
     ctx.register_table("vcf", Arc::new(vcf_provider))?;
@@ -750,7 +784,12 @@ pub async fn stream_vcf_chunks_to_writer<W: std::io::Write + ?Sized>(
                 }
             };
             if !zstd_passthrough {
-                let len = comp.len() as u32;
+                let len = u32::try_from(comp.len()).map_err(|_| {
+                    DataFusionError::Execution(format!(
+                        "Compressed VCF chunk length {} exceeds u32::MAX",
+                        comp.len()
+                    ))
+                })?;
                 w.write_all(&len.to_le_bytes()).map_err(|e| {
                     DataFusionError::Execution(format!("Write spool len failed: {e}"))
                 })?;

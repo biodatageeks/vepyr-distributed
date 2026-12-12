@@ -13,7 +13,7 @@ use datafusion_bio_format_ensembl_cache::{
     EnsemblEntityKind, VEP_CACHE_VERSION_METADATA_KEY, build_export_query,
 };
 use datafusion_bio_function_vep::cache::manifest::{
-    ChromDatasetEntry, ChromManifest, canonical_chrom_label,
+    CHROM_MANIFEST_FILE, ChromDatasetEntry, ChromManifest, canonical_chrom_label,
 };
 use datafusion_bio_function_vep::cache::schema::with_cache_identity_metadata;
 use datafusion_bio_function_vep::parquet_cache::scan::ContextParquetShardWriter;
@@ -141,10 +141,11 @@ pub async fn build_distributed_cache_chrom(
         )));
     }
 
-    let scan_cfg = EnsemblScanConfig {
+    let mut scan_cfg = EnsemblScanConfig {
         raw_cache_root: raw_cache_root.to_string(),
         entity_kind: entity.to_string(),
         cache_source_type: cache_source_type.to_string(),
+        expected_cache_version: expected_cache_version.map(str::to_string),
         chrom_filter: Some(source_chrom.clone()),
         desired_tasks,
         partitions_per_task: partitions_per_task.max(1),
@@ -154,13 +155,17 @@ pub async fn build_distributed_cache_chrom(
     };
 
     let ctx = build_coordinator_context(worker_urls, partitions_per_task.max(1))?;
-    let provider = DistributedEnsemblTableProvider::try_new(scan_cfg)?;
-    let provider_schema = provider.schema();
+    let probe_provider = DistributedEnsemblTableProvider::try_new(scan_cfg.clone())?;
+    let provider_schema = probe_provider.schema();
     let cache_version = detect_cache_version(
         provider_schema.as_ref(),
         raw_cache_root,
         expected_cache_version,
     )?;
+    // Pin the detected cache_version on the distributed scan config so every
+    // remote worker validates its local raw cache against the exact same release.
+    scan_cfg.expected_cache_version = Some(cache_version.clone());
+    let provider = DistributedEnsemblTableProvider::try_new(scan_cfg)?;
 
     let table_name = "ensembl_src";
     ctx.register_table(table_name, Arc::new(provider))?;
@@ -288,7 +293,7 @@ pub async fn build_distributed_cache_chrom(
                 },
                 warm_starts_zstd: warm_zstd,
             };
-            let build_ctx = build_coordinator_context(worker_urls, partitions_per_task.max(2))?;
+            let build_ctx = build_coordinator_context(worker_urls, partitions_per_task.max(1))?;
             build_ctx.register_table(
                 "var_build",
                 Arc::new(VepVariationBuildTableProvider::new(build_cfg)),
@@ -493,13 +498,12 @@ pub async fn build_distributed_cache_chrom(
     let write_pass_s = write_start.elapsed().as_secs_f64();
     let file_bytes = std::fs::metadata(&shard_path).map(|m| m.len()).unwrap_or(0);
 
-    // Update entity manifest deterministically
-    let manifest = ChromManifest::new(vec![ChromDatasetEntry::new(
-        manifest_chrom,
-        file_name,
-        rows,
-    )]);
-    manifest.merge_write_to_entity_dir(&entity_dir)?;
+    // Update entity manifest atomically under an advisory file lock.
+    // Mirror upstream: skip empty contigs (rows == 0) and remove any stale
+    // manifest entry for this chromosome so `chrom_manifest.json` never points
+    // to a non-existent shard.
+    let entry_opt = (rows > 0).then(|| ChromDatasetEntry::new(&manifest_chrom, &file_name, rows));
+    update_manifest_atomic(&entity_dir, &manifest_chrom, entry_opt)?;
 
     Ok(DistributedCacheBuildResult {
         entity: entity.to_string(),
@@ -512,6 +516,65 @@ pub async fn build_distributed_cache_chrom(
         write_pass_s,
         output_path: shard_path.display().to_string(),
     })
+}
+
+/// Atomically upsert or remove `chrom` in `<entity_dir>/chrom_manifest.json`
+/// under an advisory file lock (`File::lock`), preventing lost updates under
+/// concurrent multi-chromosome builds and truncated JSON on crash.
+fn update_manifest_atomic(
+    entity_dir: &std::path::Path,
+    chrom: &str,
+    entry_opt: Option<ChromDatasetEntry>,
+) -> Result<()> {
+    let lock_path = entity_dir.join(".chrom_manifest.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to open manifest lock '{}': {e}",
+                lock_path.display()
+            ))
+        })?;
+    lock_file.lock().map_err(|e| {
+        DataFusionError::Execution(format!(
+            "Failed to lock manifest '{}': {e}",
+            lock_path.display()
+        ))
+    })?;
+
+    let manifest_path = entity_dir.join(CHROM_MANIFEST_FILE);
+    let mut entries = if manifest_path.exists() {
+        ChromManifest::read_from_entity_dir(entity_dir)?.entries
+    } else {
+        Vec::new()
+    };
+
+    match entry_opt {
+        Some(entry) => match entries.iter_mut().find(|e| e.chrom == entry.chrom) {
+            Some(slot) => *slot = entry,
+            None => entries.push(entry),
+        },
+        None => {
+            entries.retain(|e| e.chrom != chrom);
+        }
+    }
+
+    let json = serde_json::to_vec_pretty(&entries)
+        .map_err(|e| DataFusionError::Execution(format!("Serialize chrom manifest failed: {e}")))?;
+    let tmp_guard = TempFileGuard::sibling_of(&manifest_path);
+    std::fs::write(tmp_guard.path(), json).map_err(|e| {
+        DataFusionError::Execution(format!(
+            "Failed to write temporary manifest '{}': {e}",
+            tmp_guard.path().display()
+        ))
+    })?;
+    tmp_guard.persist(&manifest_path)?;
+    // `lock_file` unlocks on drop.
+    Ok(())
 }
 
 fn max_af_from_pairs(raw: &str) -> f64 {

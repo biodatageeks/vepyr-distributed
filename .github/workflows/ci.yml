@@ -11,7 +11,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy & Unit Tests
+    name: Format, Clippy & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,3 +32,18 @@ jobs:
 
       - name: Run unit and integration tests
         run: cargo test --all-targets
+
+  msrv:
+    name: MSRV (1.94.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@1.94.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check compilation on MSRV
+        run: cargo check --all-targets

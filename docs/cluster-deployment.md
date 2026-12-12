@@ -28,7 +28,7 @@ Copy `target/release/vepyr_worker` to `/data/bin/vepyr_worker` on all worker nod
 
 ## 2. Start Worker Daemons
 
-> **Security note:** `vepyr_worker` binds to `127.0.0.1:9001` by default because Arrow Flight gRPC runs without built-in TLS or authentication. Only bind to `0.0.0.0:9001` (or the private VPC interface IP) inside an isolated private VPC where firewall rules restrict port `9001` strictly to the coordinator node.
+> **Security & scratch disk note:** `vepyr_worker` binds to `127.0.0.1:9001` by default because Arrow Flight gRPC runs without built-in TLS or authentication; any reachable client can read files accessible to the worker process. Only bind to `0.0.0.0:9001` inside an isolated private VPC with firewall rules restricting port `9001` strictly to the coordinator, and run the daemon as an unprivileged user with read-only data mounts. For large `variation` builds (up to 2.5 GB on `chr1`) and whole-genome VCF spooling, set `TMPDIR=/data/scratch` on **both** the coordinator and workers so temporary shards are written to SSD rather than `tmpfs` RAM.
 
 On each worker node (`worker-1..4`):
 

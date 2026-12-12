@@ -22,6 +22,7 @@ use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -39,10 +40,13 @@ use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnsemblScanConfig {
     pub raw_cache_root: String,
     pub entity_kind: String,
     pub cache_source_type: String,
+    #[serde(default)]
+    pub expected_cache_version: Option<String>,
     pub chrom_filter: Option<String>,
     pub desired_tasks: usize,
     pub partitions_per_task: usize,
@@ -81,6 +85,9 @@ pub fn build_local_ensembl_provider(cfg: &EnsemblScanConfig) -> Result<Arc<dyn T
     let source_type = parse_cache_source_type(&cfg.cache_source_type)?;
     let mut opts =
         EnsemblCacheOptions::new(&cfg.raw_cache_root).with_cache_source_type(source_type);
+    if let Some(ref expected) = cfg.expected_cache_version {
+        opts = opts.with_expected_cache_version(expected);
+    }
     opts.target_partitions = Some(cfg.total_partitions.max(1));
     opts.preserve_sort_order = Some(cfg.preserve_sort_order);
     // Cap Storable partitions to `total_partitions` so `EnsemblCacheTableProvider`
@@ -218,8 +225,9 @@ impl ExecutionPlan for EnsemblCacheScanExec {
                 let scanned_plan = provider
                     .scan(&state, cfg.projection.as_ref(), &filters, None)
                     .await?;
-                let inner_plan: Arc<dyn ExecutionPlan> = if scanned_plan.name()
-                    == "SortPreservingMergeExec"
+                let inner_plan: Arc<dyn ExecutionPlan> = if scanned_plan
+                    .downcast_ref::<SortPreservingMergeExec>()
+                    .is_some()
                     && scanned_plan.children().len() == 1
                 {
                     Arc::clone(scanned_plan.children()[0])
@@ -228,6 +236,13 @@ impl ExecutionPlan for EnsemblCacheScanExec {
                 };
                 let actual_parts = inner_plan.properties().partitioning.partition_count();
                 let stride = cfg.total_partitions.max(1);
+                if actual_parts == 1 && stride > 1 {
+                    log::warn!(
+                        "EnsemblCacheScanExec({} {:?}): provider exposed only 1 partition (requested {stride}); execution will not scale across tasks",
+                        cfg.entity_kind,
+                        cfg.chrom_filter
+                    );
+                }
                 if global_part >= actual_parts {
                     return Ok(Box::pin(RecordBatchStreamAdapter::new(
                         Arc::clone(&out_schema),

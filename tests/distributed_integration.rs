@@ -236,6 +236,7 @@ async fn two_worker_variation_build_matches_single_node_and_respects_cache_versi
         raw_cache_root: raw_root.to_str().unwrap().to_string(),
         entity_kind: "variation".to_string(),
         cache_source_type: "merged".to_string(),
+        expected_cache_version: Some("115".to_string()),
         chrom_filter: Some("22".to_string()),
         desired_tasks: 2,
         partitions_per_task: 2,
@@ -520,6 +521,16 @@ async fn two_worker_context_entities_match_single_node_order_and_writer_properti
         !stale_shard.exists(),
         "0-row rebuild with overwrite=true must remove stale shard"
     );
+    // Manifest must also omit chr22 (no dangling pointer to a removed file)
+    let reg_manifest =
+        datafusion_bio_function_vep::cache::manifest::ChromManifest::read_from_entity_dir(
+            &dist_out.join("regulatory"),
+        )
+        .unwrap();
+    assert!(
+        reg_manifest.path_for_chrom("chr22").is_none(),
+        "0-row rebuild must remove stale chrom entry from chrom_manifest.json"
+    );
 
     h1.abort();
     h2.abort();
@@ -607,7 +618,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         }
     }
     let ref_sha = hex::encode(Sha256::digest(&ref_bytes));
-    assert_eq!(ref_rows, 25);
+    assert_eq!(ref_rows, 26);
 
     // Exercise `plan_balanced_vcf_partitions` directly on the real indexed `.vcf.gz` + `.tbi`
     let planned_specs =

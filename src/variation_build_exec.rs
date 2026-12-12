@@ -36,6 +36,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -75,6 +76,7 @@ use crate::{TempDirGuard, TempFileGuard, unique_temp_suffix};
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VariationBuildMeta {
     pub raw_cache_root: String,
     pub cache_source_type: String,
@@ -114,9 +116,11 @@ pub fn compress_warm_starts(warm: &BTreeSet<i64>) -> Result<Vec<u8>> {
         .map_err(|e| DataFusionError::Execution(format!("zstd compress warm_starts failed: {e}")))
 }
 
-pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<HashSet<i64>> {
+/// Decode delta+zstd warm positions into a compact sorted `Vec<i64>` (8 B/entry
+/// instead of ~24 B/entry for a `HashSet`, queried via `binary_search`).
+pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<Vec<i64>> {
     if zstd_bytes.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(Vec::new());
     }
     let raw = zstd::stream::decode_all(Cursor::new(zstd_bytes))
         .map_err(|e| DataFusionError::Execution(format!("zstd decode warm_starts failed: {e}")))?;
@@ -126,14 +130,14 @@ pub fn decompress_warm_starts(zstd_bytes: &[u8]) -> Result<HashSet<i64>> {
         ));
     }
     let count = raw.len() / 8;
-    let mut set = HashSet::with_capacity(count);
+    let mut vec = Vec::with_capacity(count);
     let mut cur: i64 = 0;
     for chunk in raw.as_chunks::<8>().0 {
         let delta = i64::from_le_bytes(*chunk);
         cur = cur.wrapping_add(delta);
-        set.insert(cur);
+        vec.push(cur);
     }
-    Ok(set)
+    Ok(vec)
 }
 
 #[derive(Debug, Clone)]
@@ -432,13 +436,23 @@ async fn scan_variation_worker_partition(
     // in a local `SortPreservingMergeExec` (1 output partition) when
     // `preserve_sort_order=true`. Unwrap it so each remote worker executes only
     // its own disjoint BGZF byte-range partition `global_part`!
-    let inner_plan: Arc<dyn ExecutionPlan> =
-        if scanned_plan.name() == "SortPreservingMergeExec" && scanned_plan.children().len() == 1 {
-            Arc::clone(scanned_plan.children()[0])
-        } else {
-            scanned_plan
-        };
+    let inner_plan: Arc<dyn ExecutionPlan> = if scanned_plan
+        .downcast_ref::<SortPreservingMergeExec>()
+        .is_some()
+        && scanned_plan.children().len() == 1
+    {
+        Arc::clone(scanned_plan.children()[0])
+    } else {
+        scanned_plan
+    };
     let actual_parts = inner_plan.properties().partitioning.partition_count();
+    if actual_parts == 1 && cfg.meta.total_partitions > 1 {
+        log::warn!(
+            "VepVariationBuildExec({}): provider exposed only 1 partition (requested {}); execution will not scale across tasks",
+            cfg.meta.chrom,
+            cfg.meta.total_partitions
+        );
+    }
     log::info!(
         "VepVariationBuildExec: chrom={} global_part={} actual_parts={} requested={}",
         cfg.meta.chrom,
@@ -525,7 +539,7 @@ pub fn variation_projected_schema(source_schema: &Schema, source_type: &str) -> 
 fn split_variation_tiers_single_pass(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
-    warm_starts: &HashSet<i64>,
+    warm_starts: &[i64],
 ) -> Result<(Option<RecordBatch>, Option<RecordBatch>)> {
     let schema = batch.schema();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
@@ -574,7 +588,7 @@ fn split_variation_tiers_single_pass(
     let mut cold_count = 0usize;
 
     for row in 0..n {
-        let is_warm = !start.is_null(row) && warm_starts.contains(&start.value(row));
+        let is_warm = !start.is_null(row) && warm_starts.binary_search(&start.value(row)).is_ok();
         if is_warm {
             tier_values.push(0i8);
             warm_mask.push(true);
@@ -771,10 +785,17 @@ pub async fn collect_variation_chunks_to_parquet(
     let out_tmp = TempFileGuard::sibling_of(shard_path);
 
     if ordered_paths.is_empty() {
-        let w = VariationParquetShardWriter::create(out_tmp.path(), Arc::clone(&out_schema))?;
-        let rows = w.finish()?;
-        out_tmp.persist(shard_path)?;
-        return Ok((rows, wire_bytes));
+        // Mirror context entities & upstream: do not write a 0-row shard;
+        // remove any stale prior shard so manifest and disk stay consistent.
+        if shard_path.exists() {
+            std::fs::remove_file(shard_path).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Failed to remove stale variation shard '{}': {e}",
+                    shard_path.display()
+                ))
+            })?;
+        }
+        return Ok((0, wire_bytes));
     }
 
     // Read schema & Arrow key-value metadata from the first pre-compressed worker shard

@@ -99,4 +99,6 @@ Ensembl VEP 110+ tabix caches store an entire chromosome's variants in a single 
 
 ## Security Model
 
-`vepyr_worker` executes Arrow Flight gRPC plans without built-in TLS or authentication and accepts file paths specified by the coordinator. Accordingly, `vepyr_worker` binds to **`127.0.0.1:9001` by default**. Multi-node deployments passing `--listen 0.0.0.0:9001` (or a private interface IP) **must** run inside an isolated private VPC protected by host/network firewall rules restricting port `9001` strictly to the coordinator.
+`vepyr_worker` executes Arrow Flight gRPC plans without built-in TLS or authentication. Any client able to reach the worker port can submit arbitrary DataFusion plans and read files accessible to the worker process (e.g., `vcf_path`, `cache_dir`, `raw_cache_root`, or standard DataFusion file scans). Accordingly, `vepyr_worker` binds to **`127.0.0.1:9001` by default**. Multi-node deployments passing `--listen 0.0.0.0:9001` (or a private interface IP) **must** run inside an isolated private VPC protected by host/network firewall rules restricting port `9001` strictly to the coordinator, preferably as an unprivileged user with read-only data mounts.
+
+Wire compatibility between coordinator and workers is guarded by `protocol_version` in `VepExtensionEnvelope` and `#[serde(deny_unknown_fields)]` on serialized operator configs.
