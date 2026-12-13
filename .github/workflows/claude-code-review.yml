@@ -8,10 +8,12 @@ jobs:
   claude-review:
     # Pull requests from forks get no secrets, so the review would only fail.
     if: github.event.pull_request.head.repo.full_name == github.repository
-    # A newer push supersedes a review still running, so two runs can't both post.
+    # One run per PR at a time, so two runs can't both post. Later runs wait
+    # rather than cancel: a cancelled run could leave a partial review, and the
+    # plugin skips PRs it has already commented on.
     concurrency:
       group: claude-review-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
