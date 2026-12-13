@@ -367,6 +367,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             writer.flush()?;
             drop(writer);
             out_tmp.persist(out_path)?;
+            // An index left from a file this run replaced points at the old
+            // file's blocks; remove it so readers cannot use it by mistake.
+            for ext in ["tbi", "csi"] {
+                let index = format!("{out}.{ext}");
+                if Path::new(&index).exists() {
+                    std::fs::remove_file(&index)?;
+                    log::warn!(
+                        "Removed stale index '{index}' of the replaced output; rebuild it with `tabix -p vcf {out}`"
+                    );
+                }
+            }
 
             let exec_and_write_s = t_exec.elapsed().as_secs_f64();
             let total_s = t_total.elapsed().as_secs_f64();

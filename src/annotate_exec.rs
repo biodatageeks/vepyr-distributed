@@ -82,6 +82,12 @@ pub enum BodyCodec {
     Bgzf,
 }
 
+impl BodyCodec {
+    fn is_zstd(&self) -> bool {
+        *self == BodyCodec::Zstd
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VepAnnotateConfig {
@@ -95,8 +101,10 @@ pub struct VepAnnotateConfig {
     pub desired_tasks: usize,
     /// How many concurrent partitions each remote task executes.
     pub partitions_per_task: usize,
-    /// Compression of the VCF body chunks sent to the coordinator.
-    #[serde(default)]
+    /// Compression of the VCF body chunks sent to the coordinator. Left out of
+    /// the plan when it is the default, so plans for `.vcf` and `.vcf.zst`
+    /// output keep their earlier shape.
+    #[serde(default, skip_serializing_if = "BodyCodec::is_zstd")]
     pub body_codec: BodyCodec,
 }
 

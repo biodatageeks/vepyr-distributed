@@ -360,6 +360,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(cfg.body_codec, BodyCodec::Zstd);
+        let plan = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            plan.get("body_codec").is_none(),
+            "the default codec must not be serialized: {plan}"
+        );
+        let bgzf = VepAnnotateConfig {
+            body_codec: BodyCodec::Bgzf,
+            ..cfg
+        };
+        assert_eq!(
+            serde_json::to_value(&bgzf).unwrap()["body_codec"],
+            serde_json::json!("bgzf")
+        );
         assert_eq!(
             serde_json::to_value(BodyCodec::Bgzf).unwrap(),
             serde_json::json!("bgzf")

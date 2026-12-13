@@ -883,6 +883,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         local_workers: 1,
         desired_tasks: 2,
         partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
     };
     let ud_ctx = build_coordinator_context(&workers, 2).unwrap();
     ud_ctx
