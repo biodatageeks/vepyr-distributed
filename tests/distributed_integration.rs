@@ -862,6 +862,59 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         assert!(fields[7].contains("CSQ="), "record not annotated: {line}");
     }
 
+    // 2c. Samples without `##FORMAT` declarations cannot be written: the run
+    //     must fail instead of emitting records shorter than the header.
+    let undeclared: String = fs::read_to_string(&multisample_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("##FORMAT"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let undeclared_path = tmp.path().join("undeclared_format_chr22.vcf");
+    fs::write(&undeclared_path, undeclared).unwrap();
+    let ud_cfg = VepAnnotateConfig {
+        vcf_path: undeclared_path.to_str().unwrap().to_string(),
+        cache_dir: cache_dir.to_str().unwrap().to_string(),
+        fasta_path: None,
+        options_json: options_json.clone(),
+        local_workers: 1,
+        desired_tasks: 2,
+        partitions_per_task: 2,
+    };
+    let ud_ctx = build_coordinator_context(&workers, 2).unwrap();
+    ud_ctx
+        .register_table(
+            "vep_ud_dist",
+            Arc::new(VepAnnotateTableProvider::new(
+                ud_cfg,
+                vec![BalancedPartitionSpec {
+                    partition_idx: 0,
+                    regions: vec![RegionRange {
+                        chrom: "chr22".to_string(),
+                        start: None,
+                        end: None,
+                    }],
+                    estimated_bytes: 100,
+                }],
+            )),
+        )
+        .unwrap();
+    let ud_plan = ud_ctx
+        .sql("SELECT * FROM vep_ud_dist")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let ud_stream = datafusion::physical_plan::execute_stream(ud_plan, ud_ctx.task_ctx()).unwrap();
+    let ud_err = stream_vcf_chunks_to_writer(ud_stream, &mut Vec::new(), false)
+        .await
+        .expect_err("samples without FORMAT declarations must fail");
+    assert!(
+        ud_err.to_string().contains("declares no FORMAT fields"),
+        "unexpected error: {ud_err}"
+    );
+
     // 3. Also run full 2-worker E2E annotation on the multi-block BGZF VCF
     //    (4,000 variants split into >1 balanced intra-chromosome partitions,
     //    local_workers = 2) and verify bit-exact SHA-256 match against single-node.

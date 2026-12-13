@@ -522,6 +522,18 @@ async fn annotate_one_partition(
         }
     }
 
+    // The coordinator's `#CHROM` line declares FORMAT and the samples whenever
+    // the input names samples. Without FORMAT fields to write (no
+    // `##FORMAT` declarations), records would silently lose those columns.
+    if !sample_names.is_empty() && format_fields.is_empty() {
+        return Err(DataFusionError::Execution(format!(
+            "'{}' names {} sample(s) but declares no FORMAT fields, so its sample columns \
+             cannot be written; add the ##FORMAT header lines",
+            config.vcf_path,
+            sample_names.len()
+        )));
+    }
+
     let file_format = header_file_format(&vcf_schema);
     let coord_zero_based = vcf_schema
         .metadata()
