@@ -27,7 +27,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use vepyr_distributed::annotate_exec::{
-    VepAnnotateConfig, VepAnnotateTableProvider, stream_vcf_chunks_to_writer,
+    VepAnnotateConfig, VepAnnotateTableProvider, build_output_header, stream_vcf_chunks_to_writer,
 };
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
@@ -288,6 +288,53 @@ async fn two_worker_variation_build_matches_single_node_and_respects_cache_versi
 
     h1.abort();
     h2.abort();
+}
+
+/// The `#CHROM` line `vepyr_coord` writes, built from the input VCF the way
+/// the coordinator opens it (no INFO or FORMAT fields projected).
+fn coordinator_column_line(vcf: &Path) -> String {
+    use datafusion::datasource::TableProvider;
+    let provider = VcfTableProvider::new(
+        vcf.to_str().unwrap().to_string(),
+        Some(vec![]),
+        Some(vec![]),
+        None,
+        false,
+    )
+    .unwrap();
+    let sample_names: Vec<String> = provider
+        .schema()
+        .metadata()
+        .get(datafusion_bio_format_core::metadata::VCF_SAMPLE_NAMES_KEY)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let header = String::from_utf8(build_output_header(&[], "d", &sample_names)).unwrap();
+    header.lines().last().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn output_column_line_matches_input_vcf_with_and_without_samples() {
+    let no_samples = fixture_vep115_dir().join("test_chr22.vcf.gz");
+    assert_eq!(
+        coordinator_column_line(&no_samples),
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let with_samples = tmp.path().join("samples.vcf");
+    fs::write(
+        &with_samples,
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr22>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\tHG003\n\
+         chr22\t16050075\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t1/1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        coordinator_column_line(&with_samples),
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\tHG003"
+    );
 }
 
 fn fixture_vep115_dir() -> PathBuf {

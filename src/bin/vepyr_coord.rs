@@ -6,7 +6,7 @@
 
 use clap::{Parser, Subcommand};
 use datafusion::datasource::TableProvider;
-use datafusion_bio_format_core::metadata::VCF_HEADER_RAW_LINES_KEY;
+use datafusion_bio_format_core::metadata::{VCF_HEADER_RAW_LINES_KEY, VCF_SAMPLE_NAMES_KEY};
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
 use datafusion_bio_function_vep::vcf_sink::{
     AnnotateVcfConfig, ColocatedOptions, annotation_header_lines,
@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use vepyr_distributed::annotate_exec::{
-    VepAnnotateConfig, VepAnnotateTableProvider, stream_vcf_chunks_to_writer,
+    VepAnnotateConfig, VepAnnotateTableProvider, build_output_header, stream_vcf_chunks_to_writer,
 };
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
@@ -287,10 +287,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Prepare output VCF header from the same `AnnotationProfile`
             let input_provider =
                 VcfTableProvider::new(vcf.clone(), Some(vec![]), Some(vec![]), None, false)?;
-            let raw_lines: Vec<String> = input_provider
-                .schema()
+            let input_schema = input_provider.schema();
+            let raw_lines: Vec<String> = input_schema
                 .metadata()
                 .get(VCF_HEADER_RAW_LINES_KEY)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let sample_names: Vec<String> = input_schema
+                .metadata()
+                .get(VCF_SAMPLE_NAMES_KEY)
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
@@ -303,22 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let file = File::create(out_tmp.path())?;
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
-            let mut header_buf = Vec::new();
-            let mut chrom_header_line: Option<String> = None;
-            for line in &header_lines {
-                if line.starts_with("#CHROM") {
-                    chrom_header_line = Some(line.clone());
-                } else {
-                    writeln!(header_buf, "{line}")?;
-                }
-            }
-            writeln!(
-                header_buf,
-                "##INFO=<ID=CSQ,Number=.,Type=String,Description=\"{csq_desc}\">"
-            )?;
-            if let Some(ch) = chrom_header_line {
-                writeln!(header_buf, "{ch}")?;
-            }
+            let header_buf = build_output_header(&header_lines, &csq_desc, &sample_names);
             if zstd_passthrough {
                 let comp_hdr = zstd::bulk::compress(&header_buf, 1)?;
                 writer.write_all(&comp_hdr)?;

@@ -24,7 +24,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_bio_format_core::metadata::{
     VCF_FORMAT_KEYS_COLUMN, VCF_INFO_KEYS_COLUMN, VCF_RAW_INFO_COLUMN, VCF_SAMPLE_NAMES_KEY,
 };
-use datafusion_bio_format_vcf::header_builder::header_file_format;
+use datafusion_bio_format_vcf::header_builder::{build_vcf_column_header, header_file_format};
 use datafusion_bio_format_vcf::serializer::batch_to_vcf_lines_for_file_format;
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
 use datafusion_bio_function_vep::register_vep_functions;
@@ -689,6 +689,39 @@ fn restore_input_columns(batch: RecordBatch) -> Result<RecordBatch> {
     let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(new_schema, cols)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Build the output VCF header text: the source header lines from
+/// `annotation_header_lines`, then the `CSQ` declaration, then the `#CHROM`
+/// column line (with `FORMAT` and the sample names when the input has
+/// samples), each ending in a newline.
+///
+/// `annotation_header_lines` returns only `##` meta lines; the upstream VCF
+/// writer adds the column line itself, so it is built here the same way.
+pub fn build_output_header(
+    header_lines: &[String],
+    csq_description: &str,
+    sample_names: &[String],
+) -> Vec<u8> {
+    let mut column_line: Option<&str> = None;
+    let mut out = String::new();
+    for line in header_lines {
+        if line.starts_with("#CHROM") {
+            column_line = Some(line);
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "##INFO=<ID=CSQ,Number=.,Type=String,Description=\"{csq_description}\">\n"
+    ));
+    match column_line {
+        Some(line) => out.push_str(line),
+        None => out.push_str(&build_vcf_column_header(sample_names)),
+    }
+    out.push('\n');
+    out.into_bytes()
 }
 
 /// Stream zstd-compressed VCF body chunks arriving from Arrow Flight workers
