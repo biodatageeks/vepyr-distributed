@@ -37,6 +37,8 @@ jobs:
       # comment has no line), read with the job's read-only token, so the review
       # can skip findings it has already posted.
       - name: Collect earlier Claude comments
+        # Non-blocking like the review: without the list, findings may repeat.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -58,7 +60,7 @@ jobs:
           prompt: |
             Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}, at commit ${{ github.event.pull_request.head.sha }}.
 
-            1. Read the "Review guidelines" in AGENTS.md, the diff (`git diff ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}`) and, where you need context, the changed files in this checkout, which is at that commit.
+            1. Read the "Review guidelines" in AGENTS.md, the diff (`git diff origin/${{ github.event.pull_request.base.ref }}...${{ github.event.pull_request.head.sha }}`) and, where you need context, the changed files in this checkout, which is at that commit.
             2. Find real problems the change introduces: bugs, and anything the guidelines flag as important. Leave out style, formatting, lint findings and issues that existed before the change.
             3. Check each candidate against the code again and keep only those you are confident are real.
             4. Read .claude-earlier-comments.jsonl in the checkout root, your inline comments from earlier runs (one JSON object per line). Drop findings one of them already covers.
