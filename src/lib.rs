@@ -240,8 +240,8 @@ pub fn codec_arc() -> Arc<VepDistributedCodec> {
 mod tests {
     use super::*;
     use crate::annotate_exec::{
-        VepAnnotateConfig, VepAnnotateExec, build_output_header, stream_vcf_chunks_to_writer,
-        vep_annotate_scale_up_leaf_node_handler,
+        VepAnnotateConfig, VepAnnotateExec, build_output_header, input_sample_names,
+        stream_vcf_chunks_to_writer, vep_annotate_scale_up_leaf_node_handler,
     };
     use crate::cache_scan_exec::{
         EnsemblCacheScanExec, EnsemblScanConfig, chrom_eq_filter_matches,
@@ -366,6 +366,25 @@ mod tests {
              ##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations. Format: Allele|Consequence\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\tHG003\n"
         );
+    }
+
+    #[test]
+    fn input_sample_names_reads_metadata_and_rejects_bad_json() {
+        use arrow::datatypes::Schema;
+        use datafusion_bio_format_core::metadata::VCF_SAMPLE_NAMES_KEY;
+        let with = |v: &str| {
+            Schema::empty().with_metadata(
+                [(VCF_SAMPLE_NAMES_KEY.to_string(), v.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert!(input_sample_names(&Schema::empty()).unwrap().is_empty());
+        assert_eq!(
+            input_sample_names(&with("[\"S1\",\"S2\"]")).unwrap(),
+            vec!["S1".to_string(), "S2".to_string()]
+        );
+        assert!(input_sample_names(&with("S1,S2")).is_err());
     }
 
     #[test]

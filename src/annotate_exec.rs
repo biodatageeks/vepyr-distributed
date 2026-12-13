@@ -53,6 +53,9 @@ use std::sync::Arc;
 use crate::TempDirGuard;
 use crate::partitioner::BalancedPartitionSpec;
 
+/// Nested FORMAT column `VcfTableProvider` uses for multisample input.
+const GENOTYPES_COLUMN: &str = "genotypes";
+
 /// Output schema for `VepAnnotateExec`: pre-formatted VCF body chunks tagged
 /// with `(partition_idx, chunk_seq)` for deterministic reassembly on the
 /// coordinator over Arrow Flight gRPC.
@@ -464,11 +467,7 @@ async fn annotate_one_partition(
     .into_iter()
     .collect();
 
-    let sample_names: Vec<String> = vcf_schema
-        .metadata()
-        .get(VCF_SAMPLE_NAMES_KEY)
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let sample_names = input_sample_names(&vcf_schema)?;
 
     let mut info_fields: Vec<String> = Vec::new();
     let mut format_fields: Vec<String> = Vec::new();
@@ -500,6 +499,26 @@ async fn annotate_one_partition(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Multisample inputs keep FORMAT data in a nested `genotypes` struct (one
+    // child per FORMAT tag, a list per sample) instead of top-level FORMAT
+    // columns. The serializer reads it from there given the tags, so project
+    // the struct and take the tags from its children; without this every
+    // sample column is dropped.
+    let genotypes_column = vcf_schema
+        .field_with_name(GENOTYPES_COLUMN)
+        .ok()
+        .and_then(|field| match field.data_type() {
+            DataType::Struct(children) => Some(children.clone()),
+            _ => None,
+        });
+    if let Some(children) = &genotypes_column {
+        for child in children {
+            if seen_format.insert(child.name().clone()) {
+                format_fields.push(child.name().clone());
+            }
         }
     }
 
@@ -566,6 +585,12 @@ async fn annotate_one_partition(
             if probe_schema.index_of(&en).is_ok() && !projection.contains(&en) {
                 projection.push(en);
             }
+        }
+    }
+    if genotypes_column.is_some() {
+        let en = engine_name(GENOTYPES_COLUMN);
+        if probe_schema.index_of(&en).is_ok() && !projection.contains(&en) {
+            projection.push(en);
         }
     }
     if probe_schema.index_of("CSQ").is_ok() && !projection.iter().any(|p| p == "CSQ") {
@@ -689,6 +714,20 @@ fn restore_input_columns(batch: RecordBatch) -> Result<RecordBatch> {
     let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(new_schema, cols)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Sample names of an input VCF, from its `VcfTableProvider` schema metadata.
+/// An input without samples has none; metadata that is present but not a JSON
+/// list of names is an error, so the header and records cannot disagree.
+pub fn input_sample_names(schema: &Schema) -> Result<Vec<String>> {
+    match schema.metadata().get(VCF_SAMPLE_NAMES_KEY) {
+        None => Ok(Vec::new()),
+        Some(json) => serde_json::from_str(json).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Invalid VCF sample names metadata ({VCF_SAMPLE_NAMES_KEY}): {e}"
+            ))
+        }),
+    }
 }
 
 /// Build the output VCF header text: the source header lines from
