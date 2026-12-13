@@ -8,6 +8,10 @@ jobs:
   claude-review:
     # Pull requests from forks get no secrets, so the review would only fail.
     if: github.event.pull_request.head.repo.full_name == github.repository
+    # A newer push supersedes a review still running, so two runs can't both post.
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -34,6 +38,8 @@ jobs:
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
           # Without --comment the plugin only prints its findings to the job log.
+          # The plugin skips a PR that Claude has already commented on, so later
+          # pushes are not reviewed again; ask for another review with @claude.
           prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment'
           # The inline-comment tool is only set up when it is allowed here; the gh
           # commands are the ones the plugin uses to read the PR and post a summary.
