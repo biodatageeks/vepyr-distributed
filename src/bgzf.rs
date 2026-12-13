@@ -10,8 +10,9 @@ use libdeflater::{CompressionError, CompressionLvl, Compressor, Crc};
 /// Uncompressed bytes per block. Same as `bgzip` and htslib (`0xff00`).
 pub const BGZF_BLOCK_DATA: usize = 0xff00;
 
-/// Compression level used for BGZF output: the `bgzip` default, and what
-/// single-node vepyr writes.
+/// libdeflate level used for BGZF output: what single-node vepyr writes
+/// (noodles-bgzf's default). `bgzip`'s default level 6 maps to libdeflate
+/// level 7 in libdeflate-backed htslib, so its files are slightly smaller.
 pub const BGZF_LEVEL: i32 = 6;
 
 /// The 28-byte empty block that ends every BGZF file.

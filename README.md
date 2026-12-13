@@ -106,7 +106,7 @@ Verify canonical VCF body SHA-256 parity:
 zstdcat /data/scratch/hg002.vcf.zst | grep -v '^#' | sha256sum
 ```
 
-For output that `bcftools` and `tabix` read directly, end `--out` with `.vcf.gz` (or `.vcf.bgz`). Workers then compress their chunks into BGZF blocks (DEFLATE level 6, the `bgzip` default) and the coordinator concatenates them, so no separate `zstd -dc | bgzip` step is needed. BGZF uses more worker CPU than zstd and sends more bytes over the network; `.vcf.zst` stays the fastest output. Index the result with `tabix -p vcf`.
+For output that `bcftools` and `tabix` read directly, end `--out` with `.vcf.gz` (or `.vcf.bgz`). Workers then compress their chunks into BGZF blocks (libdeflate level 6, as single-node vepyr writes) and the coordinator concatenates them, so no separate `zstd -dc | bgzip` step is needed. BGZF uses more worker CPU than zstd and sends more bytes over the network; `.vcf.zst` stays the fastest output. Index the result with `tabix -p vcf`.
 
 ### 4. Distributed intra-chromosome cache build
 
