@@ -27,9 +27,10 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use vepyr_distributed::annotate_exec::{
-    VepAnnotateConfig, VepAnnotateTableProvider, build_output_header, input_sample_names,
-    stream_vcf_chunks_to_writer,
+    BodyCodec, VepAnnotateConfig, VepAnnotateTableProvider, build_output_header,
+    input_sample_names, stream_vcf_chunks_to_writer,
 };
+use vepyr_distributed::bgzf::BGZF_EOF;
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
 use vepyr_distributed::codec::VepDistributedCodec;
@@ -744,6 +745,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
                 local_workers,
                 desired_tasks: 2,
                 partitions_per_task: 2,
+                body_codec: BodyCodec::Zstd,
             };
             let ctx = build_coordinator_context(&workers, 2).unwrap();
             ctx.register_table(
@@ -831,6 +833,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         local_workers: 1,
         desired_tasks: 2,
         partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
     };
     let ms_ctx = build_coordinator_context(&workers, 2).unwrap();
     ms_ctx
@@ -971,12 +974,16 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         local_workers: 2,
         desired_tasks: 2,
         partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
     };
     let multi_ctx = build_coordinator_context(&workers, 2).unwrap();
     multi_ctx
         .register_table(
             "vep_multi_dist",
-            Arc::new(VepAnnotateTableProvider::new(multi_ann_cfg, multi_specs)),
+            Arc::new(VepAnnotateTableProvider::new(
+                multi_ann_cfg.clone(),
+                multi_specs.clone(),
+            )),
         )
         .unwrap();
     let multi_plan = multi_ctx
@@ -999,6 +1006,47 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         "multi-block BGZF 2-worker annotation (4,000 variants, local_workers=2) must match single-node SHA-256 bit-for-bit"
     );
     assert_eq!(multi_dist_bytes, multi_ref_bytes);
+
+    // 4. BGZF output: workers send BGZF blocks, the coordinator concatenates
+    //    them unchanged and ends the file with the EOF block. The result must
+    //    be one valid BGZF stream that decompresses to the same bytes.
+    let bgzf_cfg = VepAnnotateConfig {
+        body_codec: BodyCodec::Bgzf,
+        ..multi_ann_cfg
+    };
+    let bgzf_ctx = build_coordinator_context(&workers, 2).unwrap();
+    bgzf_ctx
+        .register_table(
+            "vep_bgzf_dist",
+            Arc::new(VepAnnotateTableProvider::new(bgzf_cfg, multi_specs.clone())),
+        )
+        .unwrap();
+    let bgzf_plan = bgzf_ctx
+        .sql("SELECT * FROM vep_bgzf_dist")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let bgzf_stream =
+        datafusion::physical_plan::execute_stream(bgzf_plan, bgzf_ctx.task_ctx()).unwrap();
+    let mut bgzf_bytes = Vec::new();
+    let bgzf_stats = stream_vcf_chunks_to_writer(bgzf_stream, &mut bgzf_bytes, true)
+        .await
+        .unwrap();
+    bgzf_bytes.extend_from_slice(&BGZF_EOF);
+    assert_eq!(bgzf_stats.total_rows, multi_ref_rows);
+    assert!(bgzf_stats.body_sha256.is_none());
+    let mut bgzf_plain = Vec::new();
+    std::io::Read::read_to_end(
+        &mut noodles_bgzf::Reader::new(bgzf_bytes.as_slice()),
+        &mut bgzf_plain,
+    )
+    .unwrap();
+    assert_eq!(
+        bgzf_plain, multi_ref_bytes,
+        "BGZF 2-worker annotation must decompress to the single-node bytes"
+    );
 
     h1.abort();
     h2.abort();

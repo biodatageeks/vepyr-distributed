@@ -51,6 +51,7 @@ use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
 use crate::TempDirGuard;
+use crate::bgzf::{BGZF_LEVEL, BgzfEncoder};
 use crate::partitioner::BalancedPartitionSpec;
 
 /// Nested FORMAT column `VcfTableProvider` uses for multisample input.
@@ -68,6 +69,19 @@ pub fn vcf_chunk_schema() -> SchemaRef {
     ]))
 }
 
+/// How workers compress the VCF body chunks they send to the coordinator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyCodec {
+    /// One zstd frame per chunk (level 1). Used for `.vcf.zst` and plain `.vcf`
+    /// output.
+    #[default]
+    Zstd,
+    /// Complete BGZF blocks per chunk, so the coordinator can write `.vcf.gz`
+    /// by concatenation.
+    Bgzf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VepAnnotateConfig {
@@ -81,6 +95,9 @@ pub struct VepAnnotateConfig {
     pub desired_tasks: usize,
     /// How many concurrent partitions each remote task executes.
     pub partitions_per_task: usize,
+    /// Compression of the VCF body chunks sent to the coordinator.
+    #[serde(default)]
+    pub body_codec: BodyCodec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,6 +641,13 @@ async fn annotate_one_partition(
 
     let mut chunk_seq: u32 = 0;
     let out_schema = vcf_chunk_schema();
+    let mut bgzf_encoder =
+        match config.body_codec {
+            BodyCodec::Zstd => None,
+            BodyCodec::Bgzf => Some(BgzfEncoder::new(BGZF_LEVEL).map_err(|e| {
+                DataFusionError::Execution(format!("Create BGZF encoder failed: {e}"))
+            })?),
+        };
 
     while let Some(batch_res) = stream.next().await {
         let batch = batch_res?;
@@ -645,11 +669,21 @@ async fn annotate_one_partition(
             bytes.extend_from_slice(l.line.as_bytes());
             bytes.push(b'\n');
         }
-        // Compress VCF body chunk with zstd (level 1, ~10x compression, >500 MB/s)
-        // before sending over Arrow Flight gRPC to slash network traffic & coordinator memory.
-        let compressed = zstd::bulk::compress(&bytes, 1).map_err(|e| {
-            DataFusionError::Execution(format!("zstd compress VCF chunk failed: {e}"))
-        })?;
+        // Compress the VCF body chunk before sending it over Arrow Flight gRPC
+        // to cut network traffic and coordinator memory: zstd level 1 frames
+        // (~20x, >2 GB/s), or BGZF blocks the coordinator concatenates as-is.
+        let compressed = match bgzf_encoder.as_mut() {
+            None => zstd::bulk::compress(&bytes, 1).map_err(|e| {
+                DataFusionError::Execution(format!("zstd compress VCF chunk failed: {e}"))
+            })?,
+            Some(encoder) => {
+                let mut out = Vec::new();
+                encoder.encode(&bytes, &mut out).map_err(|e| {
+                    DataFusionError::Execution(format!("BGZF compress VCF chunk failed: {e}"))
+                })?;
+                out
+            }
+        };
         let chunk_batch = RecordBatch::try_new(
             Arc::clone(&out_schema),
             vec![

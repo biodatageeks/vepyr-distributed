@@ -59,6 +59,7 @@ On the coordinator (`src/lib.rs`), `SessionStateBuilder` registers:
 - The coordinator validates strictly monotonic `chunk_seq` per `partition_idx`, writes output to an atomic sibling temporary file, and persists via `rename` on completion (refusing to clobber existing outputs unless `--overwrite` is passed).
 - When `--out` ends with `.zst`, the coordinator writes the VCF header as one compressed frame and concatenates per-partition spool files directly via `std::io::copy` — **zero decompression and zero recompression** on the coordinator.
 - When `--out` ends with `.vcf`, the coordinator decompresses frames on the fly, writes uncompressed VCF, and reports the canonical uncompressed `body_sha256`.
+- When `--out` ends with `.gz` or `.bgz`, the plan carries `body_codec = "bgzf"` and each worker compresses its chunks into complete BGZF blocks instead of zstd frames (`src/bgzf.rs`: 65,280 uncompressed bytes per block, libdeflate level 6). The coordinator writes the header as BGZF blocks, concatenates the per-partition spool files unchanged, and ends the file with the 28-byte BGZF EOF block. The result is a valid BGZF file that `bcftools` reads and `tabix -p vcf` indexes, again with no decompression or recompression on the coordinator. `body_sha256` is not reported for compressed output; check it with `bgzip -dc | grep -v '^#' | sha256sum`.
 
 ---
 
