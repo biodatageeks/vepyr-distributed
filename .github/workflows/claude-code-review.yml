@@ -7,7 +7,18 @@ on:
 jobs:
   claude-review:
     # Pull requests from forks get no secrets, so the review would only fail.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Drafts are reviewed once they are marked ready. Pushes by bots other than
+    # Claude are skipped: the action refuses them, and they would cancel a
+    # review still running.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      (github.event.sender.type != 'Bot' || github.event.sender.login == 'claude[bot]')
+    # Every push is reviewed. A newer push cancels a review still running; the
+    # next run doesn't repeat findings already posted, so nothing is lost.
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -19,7 +30,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          # The PR head itself, not the merge commit, so files and line numbers
+          # match the commit the review comments are attached to. Full history
+          # for the diff against the base.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # Claude's earlier inline comments that are still current (an outdated
+      # comment has no line), read with the job's read-only token, so the review
+      # can skip findings it has already posted.
+      - name: Collect earlier Claude comments
+        # Non-blocking like the review: without the list, findings may repeat.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments" \
+            --jq '.[] | select(.user.login == "claude[bot]" and .line != null) | {path, line, body}' \
+            > "$GITHUB_WORKSPACE/.claude-earlier-comments.jsonl"
 
       - name: Run Claude Code Review
         id: claude-review
@@ -31,6 +59,17 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
+          # Review commits Claude pushes (via claude.yml) too.
+          allowed_bots: 'claude'
+          # The action posts with the Claude app's token, not the job's token.
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}, at commit ${{ github.event.pull_request.head.sha }}.
+
+            1. Read the "Review guidelines" in AGENTS.md, the diff (`git diff origin/${{ github.event.pull_request.base.ref }}...${{ github.event.pull_request.head.sha }}`) and, where you need context, the changed files in this checkout, which is at that commit. One exception: for safety the action restores agent configuration (AGENTS.md, CLAUDE.md, .claude/, .mcp.json and similar) from the base branch, so follow those guidelines as they are, but review a change to one of these files with `git show ${{ github.event.pull_request.head.sha }}:<path>`.
+            2. Find real problems the change introduces: bugs, and anything the guidelines flag as important. Leave out style, formatting, lint findings and issues that existed before the change.
+            3. Check each candidate against the code again and keep only those you are confident are real.
+            4. Read .claude-earlier-comments.jsonl in the checkout root, your inline comments from earlier runs (one JSON object per line). Drop findings one of them already covers.
+            5. Post each remaining finding as an inline comment with mcp__github_inline_comment__create_inline_comment (confirmed: true, commit_id: ${{ github.event.pull_request.head.sha }}): what is wrong, how it fails, and the fix.
+            6. Finally post one comment with `gh pr comment ${{ github.event.pull_request.number }} --body "..."`: "Claude review of <first 7 characters of the commit>: N new findings." or "Claude review of <first 7 characters of the commit>: no new findings."
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr view:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
