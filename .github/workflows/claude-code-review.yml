@@ -9,8 +9,7 @@ jobs:
     # Pull requests from forks get no secrets, so the review would only fail.
     if: github.event.pull_request.head.repo.full_name == github.repository
     # One run per PR at a time, so two runs can't both post. Later runs wait
-    # rather than cancel: a cancelled run could leave a partial review, and the
-    # plugin skips PRs it has already commented on.
+    # rather than cancel, so a run is never stopped halfway through posting.
     concurrency:
       group: claude-review-${{ github.event.pull_request.number }}
       cancel-in-progress: false
@@ -40,8 +39,10 @@ jobs:
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
           # Without --comment the plugin only prints its findings to the job log.
-          # The plugin skips a PR that Claude has already commented on, so later
-          # pushes are not reviewed again; ask for another review with @claude.
+          # The plugin skips a PR once Claude has posted a summary comment on it
+          # (a review with no findings). After a review with inline findings,
+          # each later push is reviewed again, which can repeat findings that
+          # are still open. Ask for another review with @claude.
           prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment'
           # The inline-comment tool is only set up when it is allowed here; the gh
           # commands are the ones the plugin uses to read the PR and post a summary.
