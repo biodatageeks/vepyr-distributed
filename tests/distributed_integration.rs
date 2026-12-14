@@ -19,7 +19,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1196,6 +1196,59 @@ async fn cli_annotate_rejects_a_plan_that_would_bypass_the_workers() {
         "the error must name the setting to change: {stderr}"
     );
     assert!(!out.exists());
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_bgzf_overwrite_drops_the_old_index_only_when_replacing_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, fasta) = write_cli_inputs(tmp.path()).await;
+    let out = tmp.path().join("out.vcf.gz");
+    let index_paths: Vec<PathBuf> = ["tbi", "csi", "gzi"]
+        .iter()
+        .map(|ext| tmp.path().join(format!("out.vcf.gz.{ext}")))
+        .collect();
+    fs::write(&out, b"old output").unwrap();
+    for index in &index_paths {
+        fs::write(index, b"old index").unwrap();
+    }
+
+    // A run that fails before writing the new file keeps the old file and its indexes.
+    // Two workers, so the plan is distributed (one runs in the coordinator).
+    let unreachable = [
+        "http://127.0.0.1:1".to_string(),
+        "http://127.0.0.1:2".to_string(),
+    ];
+    let failed = run_coord_annotate(&unreachable, &cache, &fasta, &out, &["--overwrite"]).await;
+    assert!(
+        !failed.status.success(),
+        "a run without a reachable worker must fail: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"old output");
+    for index in &index_paths {
+        assert!(
+            index.exists(),
+            "{} removed by a failed run",
+            index.display()
+        );
+    }
+
+    // A run that replaces the file removes every index of the old one.
+    let (w1, _n1, h1) = spawn_counting_worker().await;
+    let (w2, _n2, h2) = spawn_counting_worker().await;
+    let res = run_coord_annotate(&[w1, w2], &cache, &fasta, &out, &["--overwrite"]).await;
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "coordinator failed: {stderr}");
+    for index in &index_paths {
+        assert!(!index.exists(), "stale {} kept", index.display());
+    }
+    let mut text = String::new();
+    noodles_bgzf::Reader::new(File::open(&out).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 4000);
     h1.abort();
     h2.abort();
 }

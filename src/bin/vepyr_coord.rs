@@ -340,25 +340,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (header_lines, csq_desc) =
                 annotation_header_lines(raw_lines, &vcf, &cache, Some(&out), &vcf_cfg)?;
 
-            // Replacing a BGZF output invalidates its index: the old .tbi/.csi/.gzi
-            // point at the replaced file's blocks. Remove them once the run is
-            // planned and about to write, so a bad flag or a planning error keeps
-            // them, and no reader can pair a stale index with the new file.
-            if output == OutputFormat::Bgzf && out_path.exists() {
-                for ext in ["tbi", "csi", "gzi"] {
-                    let index = format!("{out}.{ext}");
-                    match std::fs::remove_file(&index) {
-                        Ok(()) => log::warn!(
-                            "Removed index '{index}' of the output being replaced; rebuild it with `tabix -p vcf {out}`"
-                        ),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(format!("Cannot remove stale index '{index}': {e}").into());
-                        }
-                    }
-                }
-            }
-
             let out_tmp = TempFileGuard::sibling_of(out_path);
             let file = File::create(out_tmp.path())?;
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
@@ -385,6 +366,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             writer.flush()?;
             drop(writer);
+            // Replacing a BGZF output invalidates its index: the old .tbi/.csi/.gzi
+            // point at the replaced file's blocks. Remove them only once the new
+            // file is complete and about to replace the old one: a run that fails
+            // earlier keeps the old file with its valid index, and a failed removal
+            // stops here, before the old file is replaced, so no reader can pair a
+            // stale index with the new file.
+            if output == OutputFormat::Bgzf && out_path.exists() {
+                for ext in ["tbi", "csi", "gzi"] {
+                    let index = format!("{out}.{ext}");
+                    match std::fs::remove_file(&index) {
+                        Ok(()) => log::warn!(
+                            "Removed index '{index}' of the output being replaced; rebuild it with `tabix -p vcf {out}`"
+                        ),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!("Cannot remove stale index '{index}': {e}").into());
+                        }
+                    }
+                }
+            }
+
             out_tmp.persist(out_path)?;
 
             let exec_and_write_s = t_exec.elapsed().as_secs_f64();
