@@ -240,8 +240,8 @@ pub fn codec_arc() -> Arc<VepDistributedCodec> {
 mod tests {
     use super::*;
     use crate::annotate_exec::{
-        VepAnnotateConfig, VepAnnotateExec, stream_vcf_chunks_to_writer,
-        vep_annotate_scale_up_leaf_node_handler,
+        VepAnnotateConfig, VepAnnotateExec, build_output_header, input_sample_names,
+        stream_vcf_chunks_to_writer, vep_annotate_scale_up_leaf_node_handler,
     };
     use crate::cache_scan_exec::{
         EnsemblCacheScanExec, EnsemblScanConfig, chrom_eq_filter_matches,
@@ -343,6 +343,71 @@ mod tests {
         assert_eq!(decoded_specs.len(), specs.len());
         let decoded_ids: HashSet<u32> = decoded_specs.iter().map(|s| s.partition_idx).collect();
         assert_eq!(decoded_ids, HashSet::from([0, 1]));
+    }
+
+    #[test]
+    fn output_header_ends_with_column_line_including_samples() {
+        let lines = vec![
+            "##fileformat=VCFv4.2".to_string(),
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">".to_string(),
+            "##datafusion-bio-function-vep=\"x\"".to_string(),
+        ];
+        let header = String::from_utf8(build_output_header(
+            &lines,
+            "Consequence annotations. Format: Allele|Consequence",
+            &["HG002".to_string(), "HG003".to_string()],
+        ))
+        .unwrap();
+        assert_eq!(
+            header,
+            "##fileformat=VCFv4.2\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##datafusion-bio-function-vep=\"x\"\n\
+             ##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations. Format: Allele|Consequence\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\tHG003\n"
+        );
+    }
+
+    #[test]
+    fn input_sample_names_reads_metadata_and_rejects_bad_json() {
+        use arrow::datatypes::Schema;
+        use datafusion_bio_format_core::metadata::VCF_SAMPLE_NAMES_KEY;
+        let with = |v: &str| {
+            Schema::empty().with_metadata(
+                [(VCF_SAMPLE_NAMES_KEY.to_string(), v.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert!(input_sample_names(&Schema::empty()).unwrap().is_empty());
+        assert_eq!(
+            input_sample_names(&with("[\"S1\",\"S2\"]")).unwrap(),
+            vec!["S1".to_string(), "S2".to_string()]
+        );
+        assert!(input_sample_names(&with("S1,S2")).is_err());
+    }
+
+    #[test]
+    fn output_header_without_samples_has_no_format_column() {
+        let header = String::from_utf8(build_output_header(
+            &["##fileformat=VCFv4.2".to_string()],
+            "d",
+            &[],
+        ))
+        .unwrap();
+        assert!(header.ends_with("\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"));
+    }
+
+    #[test]
+    fn output_header_keeps_a_given_column_line_once() {
+        let lines = vec![
+            "##fileformat=VCFv4.2".to_string(),
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1".to_string(),
+        ];
+        let header =
+            String::from_utf8(build_output_header(&lines, "d", &["OTHER".to_string()])).unwrap();
+        assert_eq!(header.matches("#CHROM").count(), 1);
+        assert!(header.ends_with("##INFO=<ID=CSQ,Number=.,Type=String,Description=\"d\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"));
     }
 
     #[test]

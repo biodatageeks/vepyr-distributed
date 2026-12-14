@@ -14,7 +14,11 @@ use crate::annotate_exec::VepAnnotateExec;
 use crate::cache_scan_exec::EnsemblCacheScanExec;
 use crate::variation_build_exec::VepVariationBuildExec;
 
-const CURRENT_PROTOCOL_VERSION: u32 = 1;
+/// Bump whenever coordinator and workers must agree on a behaviour change, so a
+/// mixed-version cluster fails at plan decoding instead of writing output with
+/// mismatched parts. 2: workers write multisample `genotypes` columns, which
+/// the coordinator's `#CHROM` line declares.
+const CURRENT_PROTOCOL_VERSION: u32 = 2;
 const TAG_VEP_ANNOTATE: u32 = 1;
 const TAG_ENSEMBL_SCAN: u32 = 2;
 const TAG_VARIATION_BUILD: u32 = 3;

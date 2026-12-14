@@ -27,7 +27,8 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use vepyr_distributed::annotate_exec::{
-    VepAnnotateConfig, VepAnnotateTableProvider, stream_vcf_chunks_to_writer,
+    VepAnnotateConfig, VepAnnotateTableProvider, build_output_header, input_sample_names,
+    stream_vcf_chunks_to_writer,
 };
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
@@ -288,6 +289,48 @@ async fn two_worker_variation_build_matches_single_node_and_respects_cache_versi
 
     h1.abort();
     h2.abort();
+}
+
+/// The `#CHROM` line `vepyr_coord` writes, built from the input VCF the way
+/// the coordinator opens it (no INFO or FORMAT fields projected).
+fn coordinator_column_line(vcf: &Path) -> String {
+    use datafusion::datasource::TableProvider;
+    let provider = VcfTableProvider::new(
+        vcf.to_str().unwrap().to_string(),
+        Some(vec![]),
+        Some(vec![]),
+        None,
+        false,
+    )
+    .unwrap();
+    let sample_names = input_sample_names(&provider.schema()).unwrap();
+    let header = String::from_utf8(build_output_header(&[], "d", &sample_names)).unwrap();
+    header.lines().last().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn output_column_line_matches_input_vcf_with_and_without_samples() {
+    let no_samples = fixture_vep115_dir().join("test_chr22.vcf.gz");
+    assert_eq!(
+        coordinator_column_line(&no_samples),
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let with_samples = tmp.path().join("samples.vcf");
+    fs::write(
+        &with_samples,
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr22>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\tHG003\n\
+         chr22\t16050075\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t1/1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        coordinator_column_line(&with_samples),
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\tHG003"
+    );
 }
 
 fn fixture_vep115_dir() -> PathBuf {
@@ -729,6 +772,148 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
             assert_eq!(dist_bytes, ref_bytes);
         }
     }
+
+    // 2b. Multisample input: FORMAT data sits in the nested `genotypes`
+    //     struct. Every record must keep its FORMAT and per-sample columns,
+    //     unchanged and in input order.
+    let mut fixture_text = String::new();
+    std::io::Read::read_to_string(
+        &mut noodles_bgzf::Reader::new(File::open(&vcf_path).unwrap()),
+        &mut fixture_text,
+    )
+    .unwrap();
+    let mut multisample_vcf = String::new();
+    let mut expected_samples: Vec<String> = Vec::new();
+    for (i, line) in fixture_text.lines().enumerate() {
+        if line.starts_with("##") {
+            multisample_vcf.push_str(line);
+            multisample_vcf.push('\n');
+        } else if line.starts_with("#CHROM") {
+            multisample_vcf.push_str(
+                "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n",
+            );
+            multisample_vcf.push_str(line);
+            multisample_vcf.push_str("\tFORMAT\tS1\tS2\n");
+        } else {
+            let samples = format!("GT:DP\t0/1:{}\t1/1:{}", 10 + i, 100 + i);
+            multisample_vcf.push_str(&format!("{line}\t{samples}\n"));
+            expected_samples.push(samples);
+        }
+    }
+    let multisample_path = tmp.path().join("multisample_chr22.vcf");
+    fs::write(&multisample_path, multisample_vcf).unwrap();
+    let ms_specs = vec![
+        BalancedPartitionSpec {
+            partition_idx: 0,
+            regions: vec![RegionRange {
+                chrom: "chr22".to_string(),
+                start: None,
+                end: Some(15_003_999),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 1,
+            regions: vec![RegionRange {
+                chrom: "chr22".to_string(),
+                start: Some(15_004_000),
+                end: None,
+            }],
+            estimated_bytes: 100,
+        },
+    ];
+    let ms_cfg = VepAnnotateConfig {
+        vcf_path: multisample_path.to_str().unwrap().to_string(),
+        cache_dir: cache_dir.to_str().unwrap().to_string(),
+        fasta_path: None,
+        options_json: options_json.clone(),
+        local_workers: 1,
+        desired_tasks: 2,
+        partitions_per_task: 2,
+    };
+    let ms_ctx = build_coordinator_context(&workers, 2).unwrap();
+    ms_ctx
+        .register_table(
+            "vep_ms_dist",
+            Arc::new(VepAnnotateTableProvider::new(ms_cfg, ms_specs)),
+        )
+        .unwrap();
+    let ms_plan = ms_ctx
+        .sql("SELECT * FROM vep_ms_dist")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let ms_stream = datafusion::physical_plan::execute_stream(ms_plan, ms_ctx.task_ctx()).unwrap();
+    let mut ms_bytes = Vec::new();
+    let ms_stats = stream_vcf_chunks_to_writer(ms_stream, &mut ms_bytes, false)
+        .await
+        .unwrap();
+    assert_eq!(ms_stats.total_rows, ref_rows);
+    let ms_out = String::from_utf8(ms_bytes).unwrap();
+    let ms_lines: Vec<&str> = ms_out.lines().collect();
+    assert_eq!(ms_lines.len(), expected_samples.len());
+    for (line, samples) in ms_lines.iter().zip(&expected_samples) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 11, "multisample record lost columns: {line}");
+        assert_eq!(fields[8..].join("\t"), *samples);
+        assert!(fields[7].contains("CSQ="), "record not annotated: {line}");
+    }
+
+    // 2c. Samples without `##FORMAT` declarations cannot be written: the run
+    //     must fail instead of emitting records shorter than the header.
+    let undeclared: String = fs::read_to_string(&multisample_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("##FORMAT"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let undeclared_path = tmp.path().join("undeclared_format_chr22.vcf");
+    fs::write(&undeclared_path, undeclared).unwrap();
+    let ud_cfg = VepAnnotateConfig {
+        vcf_path: undeclared_path.to_str().unwrap().to_string(),
+        cache_dir: cache_dir.to_str().unwrap().to_string(),
+        fasta_path: None,
+        options_json: options_json.clone(),
+        local_workers: 1,
+        desired_tasks: 2,
+        partitions_per_task: 2,
+    };
+    let ud_ctx = build_coordinator_context(&workers, 2).unwrap();
+    ud_ctx
+        .register_table(
+            "vep_ud_dist",
+            Arc::new(VepAnnotateTableProvider::new(
+                ud_cfg,
+                vec![BalancedPartitionSpec {
+                    partition_idx: 0,
+                    regions: vec![RegionRange {
+                        chrom: "chr22".to_string(),
+                        start: None,
+                        end: None,
+                    }],
+                    estimated_bytes: 100,
+                }],
+            )),
+        )
+        .unwrap();
+    let ud_plan = ud_ctx
+        .sql("SELECT * FROM vep_ud_dist")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let ud_stream = datafusion::physical_plan::execute_stream(ud_plan, ud_ctx.task_ctx()).unwrap();
+    let ud_err = stream_vcf_chunks_to_writer(ud_stream, &mut Vec::new(), false)
+        .await
+        .expect_err("samples without FORMAT declarations must fail");
+    assert!(
+        ud_err.to_string().contains("declares no FORMAT fields"),
+        "unexpected error: {ud_err}"
+    );
 
     // 3. Also run full 2-worker E2E annotation on the multi-block BGZF VCF
     //    (4,000 variants split into >1 balanced intra-chromosome partitions,

@@ -24,7 +24,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_bio_format_core::metadata::{
     VCF_FORMAT_KEYS_COLUMN, VCF_INFO_KEYS_COLUMN, VCF_RAW_INFO_COLUMN, VCF_SAMPLE_NAMES_KEY,
 };
-use datafusion_bio_format_vcf::header_builder::header_file_format;
+use datafusion_bio_format_vcf::header_builder::{build_vcf_column_header, header_file_format};
 use datafusion_bio_format_vcf::serializer::batch_to_vcf_lines_for_file_format;
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
 use datafusion_bio_function_vep::register_vep_functions;
@@ -52,6 +52,9 @@ use std::sync::Arc;
 
 use crate::TempDirGuard;
 use crate::partitioner::BalancedPartitionSpec;
+
+/// Nested FORMAT column `VcfTableProvider` uses for multisample input.
+const GENOTYPES_COLUMN: &str = "genotypes";
 
 /// Output schema for `VepAnnotateExec`: pre-formatted VCF body chunks tagged
 /// with `(partition_idx, chunk_seq)` for deterministic reassembly on the
@@ -464,11 +467,7 @@ async fn annotate_one_partition(
     .into_iter()
     .collect();
 
-    let sample_names: Vec<String> = vcf_schema
-        .metadata()
-        .get(VCF_SAMPLE_NAMES_KEY)
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let sample_names = input_sample_names(&vcf_schema)?;
 
     let mut info_fields: Vec<String> = Vec::new();
     let mut format_fields: Vec<String> = Vec::new();
@@ -501,6 +500,38 @@ async fn annotate_one_partition(
             }
             _ => {}
         }
+    }
+
+    // Multisample inputs keep FORMAT data in a nested `genotypes` struct (one
+    // child per FORMAT tag, a list per sample) instead of top-level FORMAT
+    // columns. The serializer reads it from there given the tags, so project
+    // the struct and take the tags from its children; without this every
+    // sample column is dropped.
+    let genotypes_column = vcf_schema
+        .field_with_name(GENOTYPES_COLUMN)
+        .ok()
+        .and_then(|field| match field.data_type() {
+            DataType::Struct(children) => Some(children.clone()),
+            _ => None,
+        });
+    if let Some(children) = &genotypes_column {
+        for child in children {
+            if seen_format.insert(child.name().clone()) {
+                format_fields.push(child.name().clone());
+            }
+        }
+    }
+
+    // The coordinator's `#CHROM` line declares FORMAT and the samples whenever
+    // the input names samples. Without FORMAT fields to write (no
+    // `##FORMAT` declarations), records would silently lose those columns.
+    if !sample_names.is_empty() && format_fields.is_empty() {
+        return Err(DataFusionError::Execution(format!(
+            "'{}' names {} sample(s) but declares no FORMAT fields, so its sample columns \
+             cannot be written; add the ##FORMAT header lines",
+            config.vcf_path,
+            sample_names.len()
+        )));
     }
 
     let file_format = header_file_format(&vcf_schema);
@@ -566,6 +597,12 @@ async fn annotate_one_partition(
             if probe_schema.index_of(&en).is_ok() && !projection.contains(&en) {
                 projection.push(en);
             }
+        }
+    }
+    if genotypes_column.is_some() {
+        let en = engine_name(GENOTYPES_COLUMN);
+        if probe_schema.index_of(&en).is_ok() && !projection.contains(&en) {
+            projection.push(en);
         }
     }
     if probe_schema.index_of("CSQ").is_ok() && !projection.iter().any(|p| p == "CSQ") {
@@ -689,6 +726,53 @@ fn restore_input_columns(batch: RecordBatch) -> Result<RecordBatch> {
     let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(new_schema, cols)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Sample names of an input VCF, from its `VcfTableProvider` schema metadata.
+/// An input without samples has none; metadata that is present but not a JSON
+/// list of names is an error, so the header and records cannot disagree.
+pub fn input_sample_names(schema: &Schema) -> Result<Vec<String>> {
+    match schema.metadata().get(VCF_SAMPLE_NAMES_KEY) {
+        None => Ok(Vec::new()),
+        Some(json) => serde_json::from_str(json).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Invalid VCF sample names metadata ({VCF_SAMPLE_NAMES_KEY}): {e}"
+            ))
+        }),
+    }
+}
+
+/// Build the output VCF header text: the source header lines from
+/// `annotation_header_lines`, then the `CSQ` declaration, then the `#CHROM`
+/// column line (with `FORMAT` and the sample names when the input has
+/// samples), each ending in a newline.
+///
+/// `annotation_header_lines` returns only `##` meta lines; the upstream VCF
+/// writer adds the column line itself, so it is built here the same way.
+pub fn build_output_header(
+    header_lines: &[String],
+    csq_description: &str,
+    sample_names: &[String],
+) -> Vec<u8> {
+    let mut column_line: Option<&str> = None;
+    let mut out = String::new();
+    for line in header_lines {
+        if line.starts_with("#CHROM") {
+            column_line = Some(line);
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "##INFO=<ID=CSQ,Number=.,Type=String,Description=\"{csq_description}\">\n"
+    ));
+    match column_line {
+        Some(line) => out.push_str(line),
+        None => out.push_str(&build_vcf_column_header(sample_names)),
+    }
+    out.push('\n');
+    out.into_bytes()
 }
 
 /// Stream zstd-compressed VCF body chunks arriving from Arrow Flight workers
