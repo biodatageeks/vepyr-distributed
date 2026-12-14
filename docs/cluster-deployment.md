@@ -113,10 +113,12 @@ W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http:/
 
 ## 4. End-to-End Parity Verification
 
-Each `vepyr_coord` run emits a structured JSON report containing `rows`, `wire_zstd_bytes`, `plan_s`, `flight_exec_s`, `assemble_s`, and `total_s`. To verify canonical VCF body SHA-256 on `.vcf.zst` output:
+Each `vepyr_coord` run emits a structured JSON report containing `rows`, `wire_bytes` (compressed bytes received from workers; also as `wire_zstd_bytes` unless the output is BGZF), `output_format`, `plan_s`, `flight_exec_s`, `assemble_s`, and `total_s`. To verify canonical VCF body SHA-256 on `.vcf.zst` output:
 
 ```bash
 zstdcat /data/scratch/chr1_m4.vcf.zst | grep -v '^#' | sha256sum
 ```
+
+For `.vcf.gz` (BGZF) output, use `bgzip -dc /data/scratch/chr1_m4.vcf.gz | grep -v '^#' | sha256sum`.
 
 To verify end-to-end cache correctness, point `--cache` to a cache directory containing the distributed-built `transcript` and `variation` shards and compare the resulting VCF body SHA-256 against Ensembl VEP 116.

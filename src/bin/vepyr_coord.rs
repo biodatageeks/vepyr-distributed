@@ -7,6 +7,7 @@
 use clap::{Parser, Subcommand};
 use datafusion::datasource::TableProvider;
 use datafusion_bio_format_core::metadata::VCF_HEADER_RAW_LINES_KEY;
+use datafusion_bio_format_vcf::VcfCompressionType;
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
 use datafusion_bio_function_vep::vcf_sink::{
     AnnotateVcfConfig, ColocatedOptions, annotation_header_lines,
@@ -19,9 +20,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use vepyr_distributed::annotate_exec::{
-    VepAnnotateConfig, VepAnnotateTableProvider, build_output_header, input_sample_names,
-    stream_vcf_chunks_to_writer,
+    BodyCodec, VepAnnotateConfig, VepAnnotateTableProvider, build_output_header,
+    input_sample_names, stream_vcf_chunks_to_writer,
 };
+use vepyr_distributed::bgzf::{BGZF_EOF, BGZF_LEVEL, BgzfEncoder};
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
 use vepyr_distributed::{TempFileGuard, build_coordinator_context, ensure_plan_uses_workers};
@@ -32,6 +34,45 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Single source of truth for annotation options shared between worker
 /// `options_json` and coordinator `AnnotateVcfConfig` (so CSQ header fields
 /// can never drift from worker execution options).
+/// Output file format, chosen from the `--out` extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    /// Uncompressed `.vcf` (any other extension).
+    Plain,
+    /// `.zst`: workers' zstd frames concatenated as-is.
+    Zstd,
+    /// `.gz` or `.bgz`: workers' BGZF blocks concatenated as-is, readable by
+    /// `bcftools` and indexable with `tabix`.
+    Bgzf,
+}
+
+impl OutputFormat {
+    fn from_path(path: &str) -> Self {
+        if path.ends_with(".zst") {
+            Self::Zstd
+        } else if path.ends_with(".gz") || path.ends_with(".bgz") {
+            Self::Bgzf
+        } else {
+            Self::Plain
+        }
+    }
+
+    fn body_codec(self) -> BodyCodec {
+        match self {
+            Self::Plain | Self::Zstd => BodyCodec::Zstd,
+            Self::Bgzf => BodyCodec::Bgzf,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "vcf",
+            Self::Zstd => "zstd",
+            Self::Bgzf => "bgzf",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AnnotationProfile {
     everything: bool,
@@ -127,7 +168,7 @@ enum Command {
         /// Path to reference FASTA (present at same path on workers).
         #[arg(long)]
         fasta: String,
-        /// Output annotated VCF path on coordinator (.vcf or .vcf.zst).
+        /// Output annotated VCF path on coordinator: .vcf, .vcf.zst, or .vcf.gz / .vcf.bgz (BGZF).
         #[arg(long)]
         out: String,
         /// Total byte-balanced genomic partitions across the cluster (default: 2 * num_workers * partitions_per_task).
@@ -206,13 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             use vepyr_distributed::partitioner::{MAX_PARTITIONS, default_partition_count};
 
-            if out.ends_with(".gz") || out.ends_with(".bgz") {
-                return Err(format!(
-                    "Unsupported output extension for '{out}': gzip/BGZF output is not supported directly; \
-                     use '.vcf' (uncompressed) or '.vcf.zst' (zero-recompression zstd passthrough)"
-                )
-                .into());
-            }
+            let output = OutputFormat::from_path(&out);
             let out_path = Path::new(&out);
             if out_path.exists() && !overwrite {
                 return Err(format!(
@@ -268,6 +303,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 local_workers,
                 desired_tasks: num_nodes,
                 partitions_per_task: partitions_per_task.max(1),
+                body_codec: output.body_codec(),
             };
 
             let ctx = build_coordinator_context(&workers, partitions_per_task.max(1))?;
@@ -296,28 +332,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default();
             let sample_names = input_sample_names(&input_schema)?;
 
-            let vcf_cfg = profile.to_vcf_config(&fasta);
+            let mut vcf_cfg = profile.to_vcf_config(&fasta);
+            // Recorded in the provenance header line, as single-node vepyr does.
+            if output == OutputFormat::Bgzf {
+                vcf_cfg.compression = VcfCompressionType::Bgzf;
+            }
             let (header_lines, csq_desc) =
                 annotation_header_lines(raw_lines, &vcf, &cache, Some(&out), &vcf_cfg)?;
 
-            let zstd_passthrough = out.ends_with(".zst");
             let out_tmp = TempFileGuard::sibling_of(out_path);
             let file = File::create(out_tmp.path())?;
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
             let header_buf = build_output_header(&header_lines, &csq_desc, &sample_names);
-            if zstd_passthrough {
-                let comp_hdr = zstd::bulk::compress(&header_buf, 1)?;
-                writer.write_all(&comp_hdr)?;
-            } else {
-                writer.write_all(&header_buf)?;
+            match output {
+                OutputFormat::Plain => writer.write_all(&header_buf)?,
+                OutputFormat::Zstd => writer.write_all(&zstd::bulk::compress(&header_buf, 1)?)?,
+                OutputFormat::Bgzf => {
+                    let mut comp_hdr = Vec::new();
+                    BgzfEncoder::new(BGZF_LEVEL)?.encode(&header_buf, &mut comp_hdr)?;
+                    writer.write_all(&comp_hdr)?;
+                }
             }
 
             let t_exec = Instant::now();
             let stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?;
-            let stats = stream_vcf_chunks_to_writer(stream, &mut writer, zstd_passthrough).await?;
+            // Zstd frames and BGZF blocks from the workers are copied through
+            // unchanged; only plain output is decompressed here.
+            let passthrough = output != OutputFormat::Plain;
+            let stats = stream_vcf_chunks_to_writer(stream, &mut writer, passthrough).await?;
+            if output == OutputFormat::Bgzf {
+                writer.write_all(&BGZF_EOF)?;
+            }
             writer.flush()?;
             drop(writer);
+            // Replacing a BGZF output invalidates its index: the old .tbi/.csi/.gzi
+            // point at the replaced file's blocks. Remove them only once the new
+            // file is complete and about to replace the old one: a run that fails
+            // earlier keeps the old file with its valid index, and a failed removal
+            // stops here, before the old file is replaced, so no reader can pair a
+            // stale index with the new file.
+            if output == OutputFormat::Bgzf && out_path.exists() {
+                for ext in ["tbi", "csi", "gzi"] {
+                    let index = format!("{out}.{ext}");
+                    match std::fs::remove_file(&index) {
+                        Ok(()) => log::warn!(
+                            "Removed index '{index}' of the output being replaced; rebuild it with `tabix -p vcf {out}`"
+                        ),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!("Cannot remove stale index '{index}': {e}").into());
+                        }
+                    }
+                }
+            }
+
             out_tmp.persist(out_path)?;
 
             let exec_and_write_s = t_exec.elapsed().as_secs_f64();
@@ -331,7 +400,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "partitions_per_task": partitions_per_task,
                 "rows": stats.total_rows,
                 "body_bytes": stats.body_bytes,
-                "wire_zstd_bytes": stats.wire_zstd_bytes,
+                // Compressed bytes received from workers, in `body_codec` format.
+                "wire_bytes": stats.wire_zstd_bytes,
+                "wire_zstd_bytes": (output.body_codec() == BodyCodec::Zstd)
+                    .then_some(stats.wire_zstd_bytes),
+                "output_format": output.name(),
                 "plan_s": part_s,
                 "flight_exec_s": stats.flight_exec_s,
                 "assemble_s": stats.assemble_s,

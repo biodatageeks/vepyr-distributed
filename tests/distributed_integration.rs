@@ -19,7 +19,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,9 +27,10 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use vepyr_distributed::annotate_exec::{
-    VepAnnotateConfig, VepAnnotateTableProvider, build_output_header, input_sample_names,
-    stream_vcf_chunks_to_writer,
+    BodyCodec, VepAnnotateConfig, VepAnnotateTableProvider, build_output_header,
+    input_sample_names, stream_vcf_chunks_to_writer,
 };
+use vepyr_distributed::bgzf::BGZF_EOF;
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
 use vepyr_distributed::codec::VepDistributedCodec;
@@ -744,6 +745,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
                 local_workers,
                 desired_tasks: 2,
                 partitions_per_task: 2,
+                body_codec: BodyCodec::Zstd,
             };
             let ctx = build_coordinator_context(&workers, 2).unwrap();
             ctx.register_table(
@@ -831,6 +833,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         local_workers: 1,
         desired_tasks: 2,
         partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
     };
     let ms_ctx = build_coordinator_context(&workers, 2).unwrap();
     ms_ctx
@@ -880,6 +883,7 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         local_workers: 1,
         desired_tasks: 2,
         partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
     };
     let ud_ctx = build_coordinator_context(&workers, 2).unwrap();
     ud_ctx
@@ -971,12 +975,16 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         local_workers: 2,
         desired_tasks: 2,
         partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
     };
     let multi_ctx = build_coordinator_context(&workers, 2).unwrap();
     multi_ctx
         .register_table(
             "vep_multi_dist",
-            Arc::new(VepAnnotateTableProvider::new(multi_ann_cfg, multi_specs)),
+            Arc::new(VepAnnotateTableProvider::new(
+                multi_ann_cfg.clone(),
+                multi_specs.clone(),
+            )),
         )
         .unwrap();
     let multi_plan = multi_ctx
@@ -999,6 +1007,47 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
         "multi-block BGZF 2-worker annotation (4,000 variants, local_workers=2) must match single-node SHA-256 bit-for-bit"
     );
     assert_eq!(multi_dist_bytes, multi_ref_bytes);
+
+    // 4. BGZF output: workers send BGZF blocks, the coordinator concatenates
+    //    them unchanged and ends the file with the EOF block. The result must
+    //    be one valid BGZF stream that decompresses to the same bytes.
+    let bgzf_cfg = VepAnnotateConfig {
+        body_codec: BodyCodec::Bgzf,
+        ..multi_ann_cfg
+    };
+    let bgzf_ctx = build_coordinator_context(&workers, 2).unwrap();
+    bgzf_ctx
+        .register_table(
+            "vep_bgzf_dist",
+            Arc::new(VepAnnotateTableProvider::new(bgzf_cfg, multi_specs.clone())),
+        )
+        .unwrap();
+    let bgzf_plan = bgzf_ctx
+        .sql("SELECT * FROM vep_bgzf_dist")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let bgzf_stream =
+        datafusion::physical_plan::execute_stream(bgzf_plan, bgzf_ctx.task_ctx()).unwrap();
+    let mut bgzf_bytes = Vec::new();
+    let bgzf_stats = stream_vcf_chunks_to_writer(bgzf_stream, &mut bgzf_bytes, true)
+        .await
+        .unwrap();
+    bgzf_bytes.extend_from_slice(&BGZF_EOF);
+    assert_eq!(bgzf_stats.total_rows, multi_ref_rows);
+    assert!(bgzf_stats.body_sha256.is_none());
+    let mut bgzf_plain = Vec::new();
+    std::io::Read::read_to_end(
+        &mut noodles_bgzf::Reader::new(bgzf_bytes.as_slice()),
+        &mut bgzf_plain,
+    )
+    .unwrap();
+    assert_eq!(
+        bgzf_plain, multi_ref_bytes,
+        "BGZF 2-worker annotation must decompress to the single-node bytes"
+    );
 
     h1.abort();
     h2.abort();
@@ -1147,6 +1196,59 @@ async fn cli_annotate_rejects_a_plan_that_would_bypass_the_workers() {
         "the error must name the setting to change: {stderr}"
     );
     assert!(!out.exists());
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_bgzf_overwrite_drops_the_old_index_only_when_replacing_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, fasta) = write_cli_inputs(tmp.path()).await;
+    let out = tmp.path().join("out.vcf.gz");
+    let index_paths: Vec<PathBuf> = ["tbi", "csi", "gzi"]
+        .iter()
+        .map(|ext| tmp.path().join(format!("out.vcf.gz.{ext}")))
+        .collect();
+    fs::write(&out, b"old output").unwrap();
+    for index in &index_paths {
+        fs::write(index, b"old index").unwrap();
+    }
+
+    // A run that fails before writing the new file keeps the old file and its indexes.
+    // Two workers, so the plan is distributed (one runs in the coordinator).
+    let unreachable = [
+        "http://127.0.0.1:1".to_string(),
+        "http://127.0.0.1:2".to_string(),
+    ];
+    let failed = run_coord_annotate(&unreachable, &cache, &fasta, &out, &["--overwrite"]).await;
+    assert!(
+        !failed.status.success(),
+        "a run without a reachable worker must fail: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"old output");
+    for index in &index_paths {
+        assert!(
+            index.exists(),
+            "{} removed by a failed run",
+            index.display()
+        );
+    }
+
+    // A run that replaces the file removes every index of the old one.
+    let (w1, _n1, h1) = spawn_counting_worker().await;
+    let (w2, _n2, h2) = spawn_counting_worker().await;
+    let res = run_coord_annotate(&[w1, w2], &cache, &fasta, &out, &["--overwrite"]).await;
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "coordinator failed: {stderr}");
+    for index in &index_paths {
+        assert!(!index.exists(), "stale {} kept", index.display());
+    }
+    let mut text = String::new();
+    noodles_bgzf::Reader::new(File::open(&out).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 4000);
     h1.abort();
     h2.abort();
 }

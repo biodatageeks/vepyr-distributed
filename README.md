@@ -21,7 +21,7 @@ It is the distributed companion to [vepyr](https://github.com/biodatageeks/vepyr
 | **[vepyr_worker](src/bin/vepyr_worker.rs)** | Stateless Arrow Flight gRPC worker daemon executing remote DataFusion stages decoded via `VepDistributedCodec` | ✅ |
 | **[vepyr_coord](src/bin/vepyr_coord.rs)** | Coordinator CLI (`annotate`, `build-cache`) wiring `datafusion-distributed` planner hooks and deterministic assembly | ✅ |
 | **[partitioner](src/partitioner.rs)** | Tabix-based intra-chromosome byte-balanced partitioning reusing `estimate_sizes_from_tbi` and `balance_partitions` | ✅ |
-| **[annotate_exec](src/annotate_exec.rs)** | `VepAnnotateExec` leaf operator (`annotate_vep(regions)`), zstd wire framing, disk-backed coordinator spooler, RFC 8878 `.vcf.zst` passthrough | ✅ |
+| **[annotate_exec](src/annotate_exec.rs)** | `VepAnnotateExec` leaf operator (`annotate_vep(regions)`), zstd wire framing, disk-backed coordinator spooler, RFC 8878 `.vcf.zst` and BGZF `.vcf.gz` passthrough | ✅ |
 | **[cache_scan_exec](src/cache_scan_exec.rs)** | `EnsemblCacheScanExec` leaf operator fanning out Storable 1 Mb files and unwrapped BGZF ranges for distributed SQL | ✅ |
 | **[variation_build_exec](src/variation_build_exec.rs)** | Single-pass `VepVariationBuildExec` with worker-side `zstd(3)` + `PageIndex` Parquet encoding and coordinator zero-recompression row-group splicing (`append_column`) | ✅ |
 | **[codec](src/codec.rs)** | `VepDistributedCodec` (`PhysicalExtensionCodec`) serializing VEPYR leaf plans in a Prost envelope over Arrow Flight | ✅ |
@@ -41,7 +41,7 @@ It is the distributed companion to [vepyr](https://github.com/biodatageeks/vepyr
 - **Intra-Chromosome Balanced Partitioning**: Splits any indexed VCF — including a single large chromosome like `chr1` or a full human genome `chr1–22` — into byte-balanced 1-based closed genomic intervals using `datafusion-bio-formats`'s `.tbi` estimator and `balance_partitions`
 - **No Scatter / Gather Bottleneck**: Eliminates external `bcftools` splitting and merging; workers read only their assigned intervals directly through `annotate_vep()` with `"regions"` row gating
 - **~24× Wire Compression**: Workers format VCF body lines and emit independent RFC 8878 `zstd` frames (29.4 GB HG002 genome → 1.20 GiB over Arrow Flight)
-- **Zero-Recompression Assembly & Bounded Coordinator Memory**: Coordinator spools frames to disk-backed per-partition files (set `TMPDIR` to disk if `/tmp` is `tmpfs`), verifies chunk sequence order, writes atomically via rename, and concatenates `.vcf.zst` frames directly without decompressing or recompressing
+- **Zero-Recompression Assembly & Bounded Coordinator Memory**: Coordinator spools frames to disk-backed per-partition files (set `TMPDIR` to disk if `/tmp` is `tmpfs`), verifies chunk sequence order, writes atomically via rename, and concatenates `.vcf.zst` frames or `.vcf.gz` BGZF blocks directly without decompressing or recompressing
 - **Bit-Exact Determinism**: Deterministic `partition_idx` ordering produces identical SHA-256 VCF body digests across $M \in \{1, 2, 4\}$ nodes and matches Ensembl VEP 116 bit-for-bit
 
 ### Distributed Ensembl Cache Construction (`build-cache`)
@@ -105,6 +105,8 @@ Verify canonical VCF body SHA-256 parity:
 ```bash
 zstdcat /data/scratch/hg002.vcf.zst | grep -v '^#' | sha256sum
 ```
+
+For output that `bcftools` and `tabix` read directly, end `--out` with `.vcf.gz` (or `.vcf.bgz`). Workers then compress their chunks into BGZF blocks (libdeflate level 6, as single-node vepyr writes) and the coordinator concatenates them, so no separate `zstd -dc | bgzip` step is needed. BGZF uses more worker CPU than zstd and sends more bytes over the network; `.vcf.zst` stays the fastest output. Index the result with `tabix -p vcf`.
 
 ### 4. Distributed intra-chromosome cache build
 

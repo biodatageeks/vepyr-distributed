@@ -5915,6 +5915,7 @@ dependencies = [
  "env_logger",
  "futures",
  "hex",
+ "libdeflater",
  "log",
  "mimalloc",
  "noodles-bgzf 0.36.0",

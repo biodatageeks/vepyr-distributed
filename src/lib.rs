@@ -2,6 +2,7 @@
 //! built on top of `datafusion-distributed` (Arrow Flight gRPC).
 
 pub mod annotate_exec;
+pub mod bgzf;
 pub mod cache_build;
 pub mod cache_scan_exec;
 pub mod codec;
@@ -240,7 +241,7 @@ pub fn codec_arc() -> Arc<VepDistributedCodec> {
 mod tests {
     use super::*;
     use crate::annotate_exec::{
-        VepAnnotateConfig, VepAnnotateExec, build_output_header, input_sample_names,
+        BodyCodec, VepAnnotateConfig, VepAnnotateExec, build_output_header, input_sample_names,
         stream_vcf_chunks_to_writer, vep_annotate_scale_up_leaf_node_handler,
     };
     use crate::cache_scan_exec::{
@@ -305,6 +306,7 @@ mod tests {
             local_workers: 2,
             desired_tasks: 4,
             partitions_per_task: 2,
+            body_codec: BodyCodec::Bgzf,
         };
         let specs = vec![
             BalancedPartitionSpec {
@@ -343,6 +345,38 @@ mod tests {
         assert_eq!(decoded_specs.len(), specs.len());
         let decoded_ids: HashSet<u32> = decoded_specs.iter().map(|s| s.partition_idx).collect();
         assert_eq!(decoded_ids, HashSet::from([0, 1]));
+    }
+
+    #[test]
+    fn vep_annotate_config_without_body_codec_defaults_to_zstd() {
+        let cfg: VepAnnotateConfig = serde_json::from_value(serde_json::json!({
+            "vcf_path": "/data/in.vcf.gz",
+            "cache_dir": "/data/cache",
+            "fasta_path": null,
+            "options_json": "{}",
+            "local_workers": 1,
+            "desired_tasks": 2,
+            "partitions_per_task": 2
+        }))
+        .unwrap();
+        assert_eq!(cfg.body_codec, BodyCodec::Zstd);
+        let plan = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            plan.get("body_codec").is_none(),
+            "the default codec must not be serialized: {plan}"
+        );
+        let bgzf = VepAnnotateConfig {
+            body_codec: BodyCodec::Bgzf,
+            ..cfg
+        };
+        assert_eq!(
+            serde_json::to_value(&bgzf).unwrap()["body_codec"],
+            serde_json::json!("bgzf")
+        );
+        assert_eq!(
+            serde_json::to_value(BodyCodec::Bgzf).unwrap(),
+            serde_json::json!("bgzf")
+        );
     }
 
     #[test]
@@ -489,6 +523,7 @@ mod tests {
             local_workers: 1,
             desired_tasks: 4,
             partitions_per_task: 2,
+            body_codec: BodyCodec::Zstd,
         };
         let specs: Vec<BalancedPartitionSpec> = (0..11u32)
             .map(|i| BalancedPartitionSpec {
