@@ -256,24 +256,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
 
-            // Replacing a BGZF output invalidates its index: the old .tbi/.csi/.gzi
-            // point at the replaced file's blocks. Remove them before the run, so
-            // no reader can pair a stale index with the new file.
-            if output == OutputFormat::Bgzf && out_path.exists() {
-                for ext in ["tbi", "csi", "gzi"] {
-                    let index = format!("{out}.{ext}");
-                    match std::fs::remove_file(&index) {
-                        Ok(()) => log::warn!(
-                            "Removed index '{index}' of the output being replaced; rebuild it with `tabix -p vcf {out}`"
-                        ),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(format!("Cannot remove stale index '{index}': {e}").into());
-                        }
-                    }
-                }
-            }
-
             let t_total = Instant::now();
             let num_nodes = workers.len().max(1);
             let target_parts = partitions
@@ -357,6 +339,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let (header_lines, csq_desc) =
                 annotation_header_lines(raw_lines, &vcf, &cache, Some(&out), &vcf_cfg)?;
+
+            // Replacing a BGZF output invalidates its index: the old .tbi/.csi/.gzi
+            // point at the replaced file's blocks. Remove them once the run is
+            // planned and about to write, so a bad flag or a planning error keeps
+            // them, and no reader can pair a stale index with the new file.
+            if output == OutputFormat::Bgzf && out_path.exists() {
+                for ext in ["tbi", "csi", "gzi"] {
+                    let index = format!("{out}.{ext}");
+                    match std::fs::remove_file(&index) {
+                        Ok(()) => log::warn!(
+                            "Removed index '{index}' of the output being replaced; rebuild it with `tabix -p vcf {out}`"
+                        ),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!("Cannot remove stale index '{index}': {e}").into());
+                        }
+                    }
+                }
+            }
 
             let out_tmp = TempFileGuard::sibling_of(out_path);
             let file = File::create(out_tmp.path())?;
