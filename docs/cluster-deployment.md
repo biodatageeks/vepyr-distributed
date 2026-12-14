@@ -36,6 +36,14 @@ On each worker node (`worker-1..4`):
 nohup /data/bin/vepyr_worker --listen 0.0.0.0:9001 </dev/null >/data/scratch/vepyr_worker.log 2>&1 &
 ```
 
+> **CPU use per worker:** how much annotation a worker runs at once is set by the coordinator, not the worker: `--partitions-per-task` is the number of partition streams per worker, and `--local-workers` is the annotation `workers` setting used inside each stream. Neither one sizes the worker's thread pool. `vepyr_worker` starts a Tokio runtime with one thread per CPU core; to make it smaller, set `TOKIO_WORKER_THREADS` when starting the daemon, for example when several workers or other jobs share a machine:
+>
+> ```bash
+> TOKIO_WORKER_THREADS=4 nohup /data/bin/vepyr_worker --listen 0.0.0.0:9001 </dev/null >/data/scratch/vepyr_worker.log 2>&1 &
+> ```
+>
+> This limits only the runtime's worker threads. Tokio's blocking pool is separate, so this is not a hard CPU limit; use `taskset`, cgroups or container CPU limits for that. With one worker per machine, keep the default. On a 16-core machine, capping threads saved about 2% with 4 workers on the machine and nothing measurable with 8 (HG002 whole genome), so it is a tool for sharing a machine, not for speed.
+
 Verify port reachability from the coordinator:
 
 ```bash
