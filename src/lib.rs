@@ -643,6 +643,86 @@ mod tests {
         );
     }
 
+    /// One stream batch holding `frames` as consecutive chunks of partition 0.
+    fn vcf_chunk_stream(
+        frames: &[Vec<u8>],
+    ) -> datafusion::physical_plan::SendableRecordBatchStream {
+        let schema = crate::annotate_exec::vcf_chunk_schema();
+        let n = frames.len();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32; n])),
+                Arc::new(UInt32Array::from_iter_values(0..n as u32)),
+                Arc::new(BinaryArray::from_iter_values(frames)),
+                Arc::new(UInt64Array::from(vec![1u64; n])),
+            ],
+        )
+        .unwrap();
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(batch)]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn plain_vcf_assembly_keeps_order_and_hash_over_many_chunks() {
+        use sha2::{Digest, Sha256};
+
+        let lines: Vec<String> = (0..500).map(|i| format!("chr1\t{i}\t.\tA\tG\n")).collect();
+        let expected = lines.concat();
+        let frames: Vec<Vec<u8>> = lines
+            .iter()
+            .map(|l| zstd::bulk::compress(l.as_bytes(), 1).unwrap())
+            .collect();
+
+        let mut out = Vec::new();
+        let stats = stream_vcf_chunks_to_writer(vcf_chunk_stream(&frames), &mut out, false)
+            .await
+            .unwrap();
+
+        assert_eq!(out, expected.as_bytes());
+        assert_eq!(stats.body_bytes, expected.len() as u64);
+        assert_eq!(
+            stats.body_sha256,
+            Some(hex::encode(Sha256::digest(expected.as_bytes())))
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_vcf_assembly_reports_a_corrupt_chunk() {
+        let good = zstd::bulk::compress(b"chr1\t1\t.\tA\tG\n", 1).unwrap();
+        let mut frames = vec![good; 20];
+        frames[10] = b"not zstd".to_vec();
+
+        let err = stream_vcf_chunks_to_writer(vcf_chunk_stream(&frames), &mut Vec::new(), false)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("zstd decode failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn plain_vcf_assembly_stops_when_the_writer_fails() {
+        struct FullDisk;
+        impl std::io::Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Many more chunks than the queues hold, so a stuck stage would hang.
+        let frames = vec![zstd::bulk::compress(b"chr1\t1\t.\tA\tG\n", 1).unwrap(); 200];
+
+        let err = stream_vcf_chunks_to_writer(vcf_chunk_stream(&frames), &mut FullDisk, false)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("disk full"), "{err}");
+    }
+
     #[tokio::test]
     async fn collect_variation_chunks_splices_ordered_and_rejects_seq_gap() {
         let dir = tempfile::tempdir().unwrap();
