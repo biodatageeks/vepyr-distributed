@@ -1,6 +1,6 @@
-//! Custom `PhysicalExtensionCodec` for serializing `VepAnnotateExec` and
-//! `EnsemblCacheScanExec` across Arrow Flight gRPC boundaries in
-//! `datafusion-distributed`.
+//! Custom `PhysicalExtensionCodec` for serializing `VepAnnotateExec`,
+//! `EnsemblCacheScanExec`, `VepVariationBuildExec` and `SiftPositionScanExec`
+//! across Arrow Flight gRPC boundaries in `datafusion-distributed`.
 
 use datafusion::common::{Result, internal_err};
 use datafusion::execution::TaskContext;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::annotate_exec::VepAnnotateExec;
 use crate::cache_scan_exec::EnsemblCacheScanExec;
+use crate::translation_sift::SiftPositionScanExec;
 use crate::variation_build_exec::VepVariationBuildExec;
 
 /// Bump whenever coordinator and workers must agree on a behaviour change, so a
@@ -22,6 +23,7 @@ const CURRENT_PROTOCOL_VERSION: u32 = 2;
 const TAG_VEP_ANNOTATE: u32 = 1;
 const TAG_ENSEMBL_SCAN: u32 = 2;
 const TAG_VARIATION_BUILD: u32 = 3;
+const TAG_SIFT_POSITION_SCAN: u32 = 4;
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct VepExtensionEnvelope {
@@ -69,6 +71,7 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
             TAG_VEP_ANNOTATE => VepAnnotateExec::decode_payload(&env.payload),
             TAG_ENSEMBL_SCAN => EnsemblCacheScanExec::decode_payload(&env.payload),
             TAG_VARIATION_BUILD => VepVariationBuildExec::decode_payload(&env.payload),
+            TAG_SIFT_POSITION_SCAN => SiftPositionScanExec::decode_payload(&env.payload),
             other => Err(proto_error(format!(
                 "Unknown VepExtensionEnvelope kind tag: {other}"
             ))),
@@ -91,6 +94,12 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
             VepExtensionEnvelope {
                 kind: TAG_ENSEMBL_SCAN,
                 payload: scan.encode_payload()?,
+                protocol_version: CURRENT_PROTOCOL_VERSION,
+            }
+        } else if let Some(sift) = node.downcast_ref::<SiftPositionScanExec>() {
+            VepExtensionEnvelope {
+                kind: TAG_SIFT_POSITION_SCAN,
+                payload: sift.encode_payload()?,
                 protocol_version: CURRENT_PROTOCOL_VERSION,
             }
         } else if let Some(vbuild) = node.downcast_ref::<VepVariationBuildExec>() {

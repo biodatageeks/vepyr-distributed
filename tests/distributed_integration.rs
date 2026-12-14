@@ -10,7 +10,8 @@ use datafusion_bio_format_ensembl_cache::{
 use datafusion_bio_format_vcf::serializer::batch_to_vcf_lines_for_file_format;
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
 use datafusion_bio_function_vep::cache::build::{
-    CacheBuildOptions, build_parquet_context_entity_chrom, build_parquet_variation_chrom,
+    CacheBuildOptions, build_parquet_context_entity_chrom, build_parquet_translation_core_chrom,
+    build_parquet_translation_sift_chrom, build_parquet_variation_chrom,
 };
 use datafusion_bio_function_vep::register_vep_functions;
 use datafusion_distributed::{DistributedExt, Worker, WorkerQueryContext};
@@ -1249,6 +1250,333 @@ async fn cli_bgzf_overwrite_drops_the_old_index_only_when_replacing_the_file() {
         .read_to_string(&mut text)
         .unwrap();
     assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 4000);
+    h1.abort();
+    h2.abort();
+}
+
+/// Stage a two-region raw cache from the chr22 fixture: the same 1 Mb Storable
+/// file under two region names, so every transcript and translation appears in
+/// two source files and the distributed build must deduplicate across workers.
+fn stage_multi_region_raw(root: &Path) -> PathBuf {
+    let fixture = fixture_vep115_dir();
+    let raw = root.join("raw_multi_region");
+    fs::create_dir_all(raw.join("22")).unwrap();
+    fs::copy(fixture.join("info.txt"), raw.join("info.txt")).unwrap();
+    for region in ["15000001-16000000.gz", "16000001-17000000.gz"] {
+        fs::copy(
+            fixture.join("22/15000001-16000000.gz"),
+            raw.join("22").join(region),
+        )
+        .unwrap();
+    }
+    fs::copy(
+        fixture.join("22/15000001-16000000_reg.gz"),
+        raw.join("22/15000001-16000000_reg.gz"),
+    )
+    .unwrap();
+    raw
+}
+
+fn row_group_layout(
+    path: &Path,
+) -> Vec<(i64, Option<Vec<parquet::file::metadata::SortingColumn>>)> {
+    ParquetMetaDataReader::new()
+        .parse_and_finish(&File::open(path).unwrap())
+        .unwrap()
+        .row_groups()
+        .iter()
+        .map(|rg| (rg.num_rows(), rg.sorting_columns().cloned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_translation_entities_match_single_node_rows_order_and_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = stage_multi_region_raw(tmp.path());
+    let dist_out = tmp.path().join("dist_out");
+    let single_out = tmp.path().join("single_out");
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    let single_opts = CacheBuildOptions {
+        cache_root: raw.to_str().unwrap().to_string(),
+        output_dir: single_out.to_str().unwrap().to_string(),
+        partitions: 2,
+        cache_source_type: CacheSourceType::Ensembl,
+        cache_version: "115".to_string(),
+        overwrite: true,
+        chrom_filter: Some(vec!["22".to_string()]),
+    };
+
+    for entity in ["translation_core", "translation_sift"] {
+        let dist_res = build_distributed_cache_chrom(
+            &workers,
+            raw.to_str().unwrap(),
+            dist_out.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            2,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let single_entry = if entity == "translation_core" {
+            build_parquet_translation_core_chrom(&single_opts, "22").await
+        } else {
+            build_parquet_translation_sift_chrom(&single_opts, "22").await
+        }
+        .unwrap();
+        assert_eq!(dist_res.entity, entity);
+        assert_eq!(dist_res.cache_version, "115");
+        assert!(dist_res.rows > 0, "{entity} should produce > 0 rows");
+        assert_eq!(dist_res.rows, single_entry.rows, "{entity} row count");
+
+        let dist_path = dist_out.join(entity).join("chr22.parquet");
+        let single_path = single_out.join(entity).join("chr22.parquet");
+
+        // Schema, including the kv metadata (cache identity, BAM policy, and the
+        // SIFT blob version for translation_sift).
+        let dist_builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&dist_path).unwrap()).unwrap();
+        let single_builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&single_path).unwrap()).unwrap();
+        assert_eq!(
+            dist_builder.schema(),
+            single_builder.schema(),
+            "{entity} schema"
+        );
+
+        // Row groups and declared sort order: none for translation_core, `key`
+        // for the point-lookup translation_sift shard.
+        assert_eq!(
+            row_group_layout(&dist_path),
+            row_group_layout(&single_path),
+            "{entity} row groups and sorting_columns"
+        );
+
+        // Both shards have a total order (one row per transcript_id, unique
+        // u64 keys), so the rows must match in file order.
+        let dist_batch = concat_batches(&read_all_batches(&dist_path));
+        let single_batch = concat_batches(&read_all_batches(&single_path));
+        assert_eq!(dist_batch, single_batch, "{entity} rows in file order");
+
+        let manifest =
+            datafusion_bio_function_vep::cache::manifest::ChromManifest::read_from_entity_dir(
+                &dist_out.join(entity),
+            )
+            .unwrap();
+        assert!(manifest.path_for_chrom("chr22").is_some());
+    }
+
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_build_cache_translation_builds_core_and_sift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = stage_multi_region_raw(tmp.path());
+    let out = tmp.path().join("out");
+    let (w1, h1) = spawn_localhost_worker().await;
+    let (w2, h2) = spawn_localhost_worker().await;
+
+    let res = tokio::process::Command::new(env!("CARGO_BIN_EXE_vepyr_coord"))
+        .arg("build-cache")
+        .args(["--workers", &format!("{w1},{w2}")])
+        .arg("--raw-cache")
+        .arg(&raw)
+        .arg("--out")
+        .arg(&out)
+        .args(["--entity", "translation", "--source-type", "ensembl"])
+        .args(["--chrom", "22", "--overwrite"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "coordinator failed: {stderr}");
+
+    let report: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    let entities: Vec<&str> = report
+        .as_array()
+        .expect("`--entity translation` reports one object per output entity")
+        .iter()
+        .map(|r| r["entity"].as_str().unwrap())
+        .collect();
+    assert_eq!(entities, ["translation_core", "translation_sift"]);
+    for entity in ["translation_core", "translation_sift"] {
+        assert!(out.join(entity).join("chr22.parquet").exists(), "{entity}");
+    }
+    assert!(!out.join("translation").exists());
+
+    h1.abort();
+    h2.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_build_preserves_reference_policy_and_chrom_synonyms() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = stage_multi_region_raw(tmp.path());
+    // A merged cache with BAM-edited transcripts, as Ensembl ships it.
+    let mut info = fs::read_to_string(raw.join("info.txt")).unwrap();
+    info.push_str("bam\tGCF_000001405.40_GRCh38.p14_knownrefseq_alns.bam\n");
+    fs::write(raw.join("info.txt"), info).unwrap();
+    fs::set_permissions(raw.join("info.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    let synonyms = raw.join("chr_synonyms.txt");
+    fs::write(&synonyms, "22\tNC_000022.11\nchr22\t22\n").unwrap();
+    fs::set_permissions(&synonyms, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let dist_out = tmp.path().join("dist_out");
+    let single_out = tmp.path().join("single_out");
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    let single_opts = CacheBuildOptions {
+        cache_root: raw.to_str().unwrap().to_string(),
+        output_dir: single_out.to_str().unwrap().to_string(),
+        partitions: 2,
+        cache_source_type: CacheSourceType::Merged,
+        cache_version: "115".to_string(),
+        overwrite: true,
+        chrom_filter: Some(vec!["22".to_string()]),
+    };
+    build_parquet_context_entity_chrom(&single_opts, EnsemblEntityKind::RegulatoryFeature, "22")
+        .await
+        .unwrap();
+
+    let build = |out: PathBuf| {
+        let workers = workers.clone();
+        let raw = raw.clone();
+        async move {
+            build_distributed_cache_chrom(
+                &workers,
+                raw.to_str().unwrap(),
+                out.to_str().unwrap(),
+                "regulatory",
+                "merged",
+                "22",
+                2,
+                None,
+                true,
+                false,
+            )
+            .await
+        }
+    };
+    build(dist_out.clone()).await.unwrap();
+
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for file in ["reference_policy.json", "chr_synonyms.txt"] {
+        let dist = dist_out.join(file);
+        let single = single_out.join(file);
+        assert!(dist.exists(), "distributed build must write {file}");
+        assert_eq!(
+            fs::read(&dist).unwrap(),
+            fs::read(&single).unwrap(),
+            "{file}"
+        );
+        assert_eq!(mode(&dist), mode(&single), "{file} permissions");
+    }
+    let policy: serde_json::Value =
+        serde_json::from_slice(&fs::read(dist_out.join("reference_policy.json")).unwrap()).unwrap();
+    assert_eq!(
+        policy,
+        json!({
+            "schema_version": 1,
+            "cache_source_type": "merged",
+            "cache_version": "115",
+            "bam_edited": true
+        })
+    );
+
+    // A destination converted from a different native cache is not relabelled,
+    // and no shard is written into it.
+    let conflicting = tmp.path().join("conflicting_out");
+    fs::create_dir_all(&conflicting).unwrap();
+    let foreign_policy = b"{\n  \"schema_version\": 1,\n  \"cache_source_type\": \"merged\",\n  \"cache_version\": \"115\",\n  \"bam_edited\": false\n}\n";
+    fs::write(conflicting.join("reference_policy.json"), foreign_policy).unwrap();
+    let err = build(conflicting.clone()).await.unwrap_err().to_string();
+    assert!(err.contains("reference policy"), "unexpected error: {err}");
+    assert_eq!(
+        fs::read(conflicting.join("reference_policy.json")).unwrap(),
+        foreign_policy
+    );
+    assert!(!conflicting.join("regulatory/chr22.parquet").exists());
+
+    // Absence of the native synonym map is authoritative: a rebuild drops the
+    // copy taken from an earlier source.
+    fs::remove_file(&synonyms).unwrap();
+    build(dist_out.clone()).await.unwrap();
+    assert!(!dist_out.join("chr_synonyms.txt").exists());
+    assert!(dist_out.join("reference_policy.json").exists());
+
+    h1.abort();
+    h2.abort();
+}
+
+/// With one partition per task the distributed planner may keep the plan in the
+/// coordinator, where only task 0's share of the Storable partitions would be
+/// scanned. The translation builds must refuse that plan instead of writing a
+/// partial shard, or write the full one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_translation_build_never_writes_a_partial_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = stage_multi_region_raw(tmp.path());
+    let out = tmp.path().join("out");
+    let single_out = tmp.path().join("single_out");
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+    let single_opts = CacheBuildOptions {
+        cache_root: raw.to_str().unwrap().to_string(),
+        output_dir: single_out.to_str().unwrap().to_string(),
+        partitions: 2,
+        cache_source_type: CacheSourceType::Ensembl,
+        cache_version: "115".to_string(),
+        overwrite: true,
+        chrom_filter: Some(vec!["22".to_string()]),
+    };
+
+    for entity in ["translation_core", "translation_sift"] {
+        let expected = if entity == "translation_core" {
+            build_parquet_translation_core_chrom(&single_opts, "22").await
+        } else {
+            build_parquet_translation_sift_chrom(&single_opts, "22").await
+        }
+        .unwrap()
+        .rows;
+        let res = build_distributed_cache_chrom(
+            &workers,
+            raw.to_str().unwrap(),
+            out.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            1,
+            None,
+            true,
+            false,
+        )
+        .await;
+        match res {
+            Ok(res) => assert_eq!(res.rows, expected, "{entity} lost rows"),
+            Err(e) => {
+                assert!(
+                    e.to_string().contains("run entirely in the coordinator"),
+                    "{entity}: {e}"
+                );
+                assert!(!out.join(entity).join("chr22.parquet").exists());
+            }
+        }
+    }
     h1.abort();
     h2.abort();
 }
