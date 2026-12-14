@@ -23,7 +23,7 @@ use vepyr_distributed::annotate_exec::{
 };
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
-use vepyr_distributed::{TempFileGuard, build_coordinator_context};
+use vepyr_distributed::{TempFileGuard, build_coordinator_context, ensure_plan_uses_workers};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -135,8 +135,9 @@ enum Command {
         /// Local `workers` per remote worker node.
         #[arg(long, default_value_t = 2)]
         local_workers: usize,
-        /// Local concurrent partition streams per remote worker task.
-        #[arg(long, default_value_t = 1)]
+        /// Local concurrent partition streams per remote worker task
+        /// (must be at least 2 when several workers are given).
+        #[arg(long, default_value_t = 2)]
         partitions_per_task: usize,
         /// Optional comma-separated chromosome filter (e.g. chr1 or chr22).
         #[arg(long, value_delimiter = ',')]
@@ -278,6 +279,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     display_plan_ascii(plan.as_ref(), false)
                 );
             }
+
+            ensure_plan_uses_workers(&plan, workers.len())?;
 
             // Prepare output VCF header from the same `AnnotationProfile`
             let input_provider =

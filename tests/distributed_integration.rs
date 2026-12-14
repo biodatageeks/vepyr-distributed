@@ -13,6 +13,7 @@ use datafusion_bio_function_vep::cache::build::{
     CacheBuildOptions, build_parquet_context_entity_chrom, build_parquet_variation_chrom,
 };
 use datafusion_bio_function_vep::register_vep_functions;
+use datafusion_distributed::{DistributedExt, Worker, WorkerQueryContext};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use serde_json::json;
@@ -21,6 +22,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
@@ -29,6 +31,7 @@ use vepyr_distributed::annotate_exec::{
 };
 use vepyr_distributed::cache_build::build_distributed_cache_chrom;
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
+use vepyr_distributed::codec::VepDistributedCodec;
 use vepyr_distributed::partitioner::{
     BalancedPartitionSpec, RegionRange, plan_balanced_vcf_partitions,
 };
@@ -812,6 +815,153 @@ async fn two_worker_e2e_annotation_matches_single_node_for_local_workers_1_and_2
     );
     assert_eq!(multi_dist_bytes, multi_ref_bytes);
 
+    h1.abort();
+    h2.abort();
+}
+
+/// Localhost worker that counts how many plan fragments it is asked to execute,
+/// so a test can tell remote execution from a silent in-coordinator run.
+async fn spawn_counting_worker() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    let worker = Worker::from_session_builder(move |ctx: WorkerQueryContext| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            Ok(ctx
+                .builder
+                .with_distributed_user_codec(VepDistributedCodec)
+                .build())
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(worker.into_worker_server())
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    (format!("http://{addr}"), received, handle)
+}
+
+/// Build the chr22 fixture cache plus a placeholder FASTA long enough for the
+/// fixture coordinates (the CLI always annotates with a reference).
+async fn write_cli_inputs(root: &Path) -> (PathBuf, PathBuf) {
+    let fixture = fixture_vep115_dir();
+    let cache_dir = root.join("parquet_cache");
+    let (url, handle) = spawn_localhost_worker().await;
+    for entity in ["transcript", "exon", "regulatory", "variation"] {
+        build_distributed_cache_chrom(
+            std::slice::from_ref(&url),
+            fixture.to_str().unwrap(),
+            cache_dir.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            2,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    handle.abort();
+
+    let fasta = root.join("ref.fa");
+    let len = 16_100_000usize;
+    let mut body = b">22\n".to_vec();
+    body.resize(body.len() + len, b'A');
+    body.push(b'\n');
+    fs::write(&fasta, body).unwrap();
+    fs::write(
+        root.join("ref.fa.fai"),
+        format!("22\t{len}\t4\t{len}\t{}\n", len + 1),
+    )
+    .unwrap();
+    (cache_dir, fasta)
+}
+
+async fn run_coord_annotate(
+    workers: &[String],
+    cache: &Path,
+    fasta: &Path,
+    out: &Path,
+    extra: &[&str],
+) -> std::process::Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_vepyr_coord"))
+        .arg("annotate")
+        .args(["--workers", &workers.join(",")])
+        .arg("--vcf")
+        .arg(fixture_vep115_dir().join("multi_block_chr22.vcf.gz"))
+        .arg("--cache")
+        .arg(cache)
+        .arg("--fasta")
+        .arg(fasta)
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .output()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_annotate_defaults_send_work_to_every_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, fasta) = write_cli_inputs(tmp.path()).await;
+    let (w1, n1, h1) = spawn_counting_worker().await;
+    let (w2, n2, h2) = spawn_counting_worker().await;
+    let out = tmp.path().join("out.vcf");
+
+    let res = run_coord_annotate(&[w1, w2], &cache, &fasta, &out, &[]).await;
+
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "coordinator failed: {stderr}");
+    let (n1, n2) = (n1.load(Ordering::SeqCst), n2.load(Ordering::SeqCst));
+    assert!(
+        n1 > 0 && n2 > 0,
+        "both workers must receive work on default settings (got {n1} and {n2})"
+    );
+    let rows = fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .count();
+    assert_eq!(rows, 4000);
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_annotate_rejects_a_plan_that_would_bypass_the_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, fasta) = write_cli_inputs(tmp.path()).await;
+    let (w1, n1, h1) = spawn_counting_worker().await;
+    let (w2, n2, h2) = spawn_counting_worker().await;
+    let out = tmp.path().join("out.vcf");
+
+    let res = run_coord_annotate(
+        &[w1, w2],
+        &cache,
+        &fasta,
+        &out,
+        &["--partitions-per-task", "1"],
+    )
+    .await;
+
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        !res.status.success(),
+        "two workers were ignored silently (they received {} and {} fragments)",
+        n1.load(Ordering::SeqCst),
+        n2.load(Ordering::SeqCst)
+    );
+    assert!(
+        stderr.contains("--partitions-per-task"),
+        "the error must name the setting to change: {stderr}"
+    );
+    assert!(!out.exists());
     h1.abort();
     h2.abort();
 }

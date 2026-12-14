@@ -11,9 +11,11 @@ pub mod variation_build_exec;
 use async_trait::async_trait;
 use datafusion::common::DataFusionError;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{
-    DistributedExt, SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver,
+    DistributedExec, DistributedExt, SessionStateBuilderExt, Worker, WorkerQueryContext,
+    WorkerResolver,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -192,6 +194,30 @@ pub fn build_coordinator_context(
         .with_distributed_scale_up_leaf_node_handler(variation_build_scale_up_leaf_node_handler)
         .build();
     Ok(SessionContext::from(state))
+}
+
+/// Fail when several workers were requested but `plan` would run entirely inside
+/// the coordinator.
+///
+/// `datafusion-distributed` only inserts a network boundary above a plan with
+/// more than one output partition, and returns the local plan unchanged
+/// otherwise. With one partition per task the workers would sit idle without
+/// any error, so reject the plan instead.
+pub fn ensure_plan_uses_workers(
+    plan: &Arc<dyn ExecutionPlan>,
+    num_workers: usize,
+) -> Result<(), DataFusionError> {
+    if plan.is::<DistributedExec>() {
+        return Ok(());
+    }
+    if num_workers > 1 {
+        return Err(DataFusionError::Configuration(format!(
+            "{num_workers} workers were given, but this plan would run entirely in the coordinator \
+             and leave them idle; use --partitions-per-task 2 or higher"
+        )));
+    }
+    log::warn!("This plan runs in the coordinator process; the worker receives no work");
+    Ok(())
 }
 
 /// Build a `datafusion_distributed::Worker` configured to decode and execute
