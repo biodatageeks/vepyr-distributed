@@ -218,7 +218,8 @@ enum Command {
         /// Optional expected Ensembl cache release version to validate against info.txt/root name.
         #[arg(long)]
         cache_version: Option<String>,
-        /// Overwrite existing output Parquet shard if present.
+        /// Overwrite existing output Parquet shard if present. Without it, `--entity
+        /// translation` keeps a finished dataset and builds the missing one.
         #[arg(long)]
         overwrite: bool,
         /// Print the DataFusion Distributed physical plan.
@@ -457,6 +458,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "write_pass_s": res.write_pass_s,
                         "total_s": res.total_s,
                         "output_path": res.output_path,
+                        // The shard existed already and was kept (resumed build).
+                        "skipped": res.skipped,
                     })
                 })
                 .collect();

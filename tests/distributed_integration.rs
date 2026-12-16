@@ -32,7 +32,7 @@ use vepyr_distributed::annotate_exec::{
     input_sample_names, stream_vcf_chunks_to_writer,
 };
 use vepyr_distributed::bgzf::BGZF_EOF;
-use vepyr_distributed::cache_build::build_distributed_cache_chrom;
+use vepyr_distributed::cache_build::{build_distributed_cache, build_distributed_cache_chrom};
 use vepyr_distributed::cache_scan_exec::{DistributedEnsemblTableProvider, EnsemblScanConfig};
 use vepyr_distributed::codec::VepDistributedCodec;
 use vepyr_distributed::partitioner::{
@@ -1254,26 +1254,78 @@ async fn cli_bgzf_overwrite_drops_the_old_index_only_when_replacing_the_file() {
     h2.abort();
 }
 
-/// Stage a two-region raw cache from the chr22 fixture: the same 1 Mb Storable
-/// file under two region names, so every transcript and translation appears in
-/// two source files and the distributed build must deduplicate across workers.
+/// Replace every occurrence of `from` with the equally long `to`. Storable
+/// strings are length-prefixed, so a same-length replacement keeps the file
+/// readable.
+fn replace_bytes(data: &mut [u8], from: &str, to: &str) {
+    assert_eq!(from.len(), to.len());
+    let hits: Vec<usize> = data
+        .windows(from.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == from.as_bytes()).then_some(i))
+        .collect();
+    assert!(!hits.is_empty(), "'{from}' not found in the fixture");
+    for i in hits {
+        data[i..i + to.len()].copy_from_slice(to.as_bytes());
+    }
+}
+
+/// Transcripts with a translation in [`stage_multi_region_raw`], with the
+/// translation that must survive the dedup.
+const MULTI_REGION_TRANSLATIONS: [(&str, &str); 5] = [
+    // In both files; the copy from the lower region wins.
+    ("ENST00000343518", "ENSP00000340510"),
+    // Only in 14000001-15000000.gz.
+    ("ENST00000452700", "ENSP00000442007"),
+    // Only in 15000001-16000000.gz.
+    ("ENST00000452800", "ENSP00000442107"),
+    // Only in 14000001-15000000.gz.
+    ("ENST00000643095", "ENSP00000495303"),
+    // Only in 15000001-16000000.gz.
+    ("ENST00000643195", "ENSP00000495403"),
+];
+
+/// Stage a raw cache with two different 1 Mb transcript files, so that a lost
+/// source file and a wrong dedup choice both change the translation datasets.
+///
+/// `15000001-16000000.gz` is the chr22 fixture. `14000001-15000000.gz` is a
+/// copy in which two of the three coding transcripts have other ids, and the
+/// third, which is then in both files, has another translation id. Every
+/// transcript in the copy has its PolyPhen humdiv and humvar matrices swapped.
+/// The shared transcript starts in the higher region, so the lowest region
+/// (which must win) is not the transcript's own region.
 fn stage_multi_region_raw(root: &Path) -> PathBuf {
     let fixture = fixture_vep115_dir();
     let raw = root.join("raw_multi_region");
     fs::create_dir_all(raw.join("22")).unwrap();
     fs::copy(fixture.join("info.txt"), raw.join("info.txt")).unwrap();
-    for region in ["15000001-16000000.gz", "16000001-17000000.gz"] {
-        fs::copy(
-            fixture.join("22/15000001-16000000.gz"),
-            raw.join("22").join(region),
-        )
-        .unwrap();
+    for file in ["15000001-16000000.gz", "15000001-16000000_reg.gz"] {
+        fs::copy(fixture.join("22").join(file), raw.join("22").join(file)).unwrap();
     }
-    fs::copy(
-        fixture.join("22/15000001-16000000_reg.gz"),
-        raw.join("22/15000001-16000000_reg.gz"),
-    )
-    .unwrap();
+
+    let gz = fs::read(fixture.join("22/15000001-16000000.gz")).unwrap();
+    // The last four bytes of a gzip file hold the uncompressed length.
+    let len = u32::from_le_bytes(gz[gz.len() - 4..].try_into().unwrap()) as usize;
+    let mut data = vec![0u8; len];
+    libdeflater::Decompressor::new()
+        .gzip_decompress(&gz, &mut data)
+        .unwrap();
+    for (from, to) in [
+        ("ENST00000452800", "ENST00000452700"),
+        ("ENSP00000442107", "ENSP00000442007"),
+        ("ENST00000643195", "ENST00000643095"),
+        ("ENSP00000495403", "ENSP00000495303"),
+        ("ENSP00000340610", "ENSP00000340510"),
+        ("polyphen_humdiv", "polyphen_hum###"),
+        ("polyphen_humvar", "polyphen_humdiv"),
+        ("polyphen_hum###", "polyphen_humvar"),
+    ] {
+        replace_bytes(&mut data, from, to);
+    }
+    let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+    let mut out = vec![0u8; compressor.gzip_compress_bound(data.len())];
+    let n = compressor.gzip_compress(&data, &mut out).unwrap();
+    fs::write(raw.join("22/14000001-15000000.gz"), &out[..n]).unwrap();
     raw
 }
 
@@ -1364,6 +1416,18 @@ async fn two_worker_translation_entities_match_single_node_rows_order_and_layout
         let dist_batch = concat_batches(&read_all_batches(&dist_path));
         let single_batch = concat_batches(&read_all_batches(&single_path));
         assert_eq!(dist_batch, single_batch, "{entity} rows in file order");
+        if entity == "translation_core" {
+            let got: Vec<(String, String)> = (0..dist_batch.num_rows())
+                .map(|row| {
+                    (
+                        extract_str(&dist_batch, "transcript_id", row),
+                        extract_str(&dist_batch, "stable_id", row),
+                    )
+                })
+                .collect();
+            let expected = MULTI_REGION_TRANSLATIONS.map(|(t, p)| (t.to_string(), p.to_string()));
+            assert_eq!(got, expected, "transcripts of both source regions");
+        }
 
         let manifest =
             datafusion_bio_function_vep::cache::manifest::ChromManifest::read_from_entity_dir(
@@ -1412,6 +1476,81 @@ async fn cli_build_cache_translation_builds_core_and_sift() {
         assert!(out.join(entity).join("chr22.parquet").exists(), "{entity}");
     }
     assert!(!out.join("translation").exists());
+
+    h1.abort();
+    h2.abort();
+}
+
+/// `--entity translation` without `--overwrite` finishes a build that stopped
+/// after its first dataset: the existing shard is kept and reported as skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn translation_build_resumes_with_the_missing_dataset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = stage_multi_region_raw(tmp.path());
+    let out = tmp.path().join("out");
+    let (w1, h1) = spawn_localhost_worker().await;
+    let (w2, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1, w2];
+    let build = async |entity: &str, source_type: &str| {
+        build_distributed_cache(
+            &workers,
+            raw.to_str().unwrap(),
+            out.to_str().unwrap(),
+            entity,
+            source_type,
+            "22",
+            2,
+            None,
+            false,
+            false,
+        )
+        .await
+    };
+    let core_path = out.join("translation_core/chr22.parquet");
+    let core_manifest = out.join("translation_core/chrom_manifest.json");
+    let sift_path = out.join("translation_sift/chr22.parquet");
+
+    let core = build("translation_core", "ensembl").await.unwrap();
+    assert!(!core[0].skipped);
+    let core_bytes = fs::read(&core_path).unwrap();
+    let core_mtime = fs::metadata(&core_path).unwrap().modified().unwrap();
+    // The run stopped between renaming the shard and recording it.
+    fs::remove_file(&core_manifest).unwrap();
+
+    // A kept shard from another source is not combined with a new one.
+    let err = build("translation", "merged").await.unwrap_err();
+    assert!(err.to_string().contains("conflicts with"), "{err}");
+    assert!(!sift_path.exists());
+
+    let resumed = build("translation", "ensembl").await.unwrap();
+    let summary: Vec<_> = resumed
+        .iter()
+        .map(|r| (r.entity.as_str(), r.skipped))
+        .collect();
+    assert_eq!(
+        summary,
+        [("translation_core", true), ("translation_sift", false)]
+    );
+    assert_eq!(resumed[0].rows, core[0].rows);
+    assert_eq!(resumed[0].file_bytes, core_bytes.len() as u64);
+    assert_eq!(resumed[0].cache_version, "115");
+    assert!(sift_path.exists());
+    assert_eq!(fs::read(&core_path).unwrap(), core_bytes);
+    assert_eq!(
+        fs::metadata(&core_path).unwrap().modified().unwrap(),
+        core_mtime,
+        "the finished shard must not be rewritten"
+    );
+    let manifest =
+        datafusion_bio_function_vep::cache::manifest::ChromManifest::read_from_entity_dir(
+            &out.join("translation_core"),
+        )
+        .unwrap();
+    assert!(manifest.path_for_chrom("chr22").is_some());
+
+    // With nothing left to build, the run is refused like any single dataset.
+    let err = build("translation", "ensembl").await.unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
 
     h1.abort();
     h2.abort();

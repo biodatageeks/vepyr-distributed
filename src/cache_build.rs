@@ -24,6 +24,7 @@ use datafusion_bio_function_vep::parquet_cache::write::{
 use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,7 +59,14 @@ pub struct DistributedCacheBuildResult {
     pub warm_pass_s: f64,
     pub write_pass_s: f64,
     pub output_path: String,
+    /// The shard already existed and was kept; nothing was built.
+    pub skipped: bool,
 }
+
+/// Rows per batch of the `translation_sift` plan. A row holds every position of
+/// one translation (tens of KB, up to about 3 MB for TTN), so DataFusion's
+/// default of 8192 rows would put hundreds of MB in each coordinator batch.
+const SIFT_BATCH_ROWS: usize = 256;
 
 /// A Parquet dataset written by `build-cache`, one directory per entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +190,11 @@ fn detect_cache_version(
 
 /// Build every dataset an `--entity` value names for one chromosome: one for
 /// most entities, `translation_core` then `translation_sift` for `translation`.
+///
+/// Without `overwrite`, an entity naming several datasets builds the missing
+/// ones and keeps the rest (`skipped` in the result), so an interrupted
+/// `translation` build can be resumed. When every shard exists there is nothing
+/// to build, and the call fails as it does for a single dataset.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_distributed_cache(
     worker_urls: &[String],
@@ -195,8 +208,19 @@ pub async fn build_distributed_cache(
     overwrite: bool,
     show_plan: bool,
 ) -> Result<Vec<DistributedCacheBuildResult>> {
+    let targets = CacheEntity::resolve(entity)?;
+    let exists = |target: &CacheEntity| {
+        output_dir_and_shard(output_dir, target.name(), chrom)
+            .1
+            .exists()
+    };
+    let resume = !overwrite && !targets.iter().all(exists);
     let mut results = Vec::new();
-    for target in CacheEntity::resolve(entity)? {
+    for target in targets {
+        if resume && exists(&target) {
+            results.push(keep_existing_shard(output_dir, target, chrom)?);
+            continue;
+        }
         results.push(
             build_distributed_cache_chrom(
                 worker_urls,
@@ -214,6 +238,66 @@ pub async fn build_distributed_cache(
         );
     }
     Ok(results)
+}
+
+/// `<output_dir>/<entity>` and the path of the `chrom` shard in it.
+fn output_dir_and_shard(output_dir: &str, entity: &str, chrom: &str) -> (PathBuf, PathBuf) {
+    let entity_dir = PathBuf::from(output_dir).join(entity);
+    let shard_path = entity_dir.join(format!("{}.parquet", canonical_chrom_label(chrom)));
+    (entity_dir, shard_path)
+}
+
+/// Report a finished shard that a resumed build keeps. Shards are renamed into
+/// place complete, but the run may have stopped before it recorded this one, so
+/// the manifest entry is written again. The dataset built in the same run
+/// checks the shard's source, release and BAM policy (`preserve_root_metadata`).
+fn keep_existing_shard(
+    output_dir: &str,
+    target: CacheEntity,
+    chrom: &str,
+) -> Result<DistributedCacheBuildResult> {
+    let t0 = Instant::now();
+    let (entity_dir, shard_path) = output_dir_and_shard(output_dir, target.name(), chrom);
+    let unreadable = |e: String| {
+        DataFusionError::Execution(format!(
+            "Cannot keep the existing shard '{}': {e}; use --overwrite to rebuild it",
+            shard_path.display()
+        ))
+    };
+    let file = std::fs::File::open(&shard_path).map_err(|e| unreadable(e.to_string()))?;
+    let file_bytes = file
+        .metadata()
+        .map_err(|e| unreadable(e.to_string()))?
+        .len();
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| unreadable(e.to_string()))?;
+    let rows = usize::try_from(reader.metadata().file_metadata().num_rows())
+        .map_err(|e| unreadable(e.to_string()))?;
+    let cache_version = reader
+        .schema()
+        .metadata()
+        .get(VEP_CACHE_VERSION_METADATA_KEY)
+        .cloned()
+        .ok_or_else(|| unreadable(format!("no {VEP_CACHE_VERSION_METADATA_KEY} metadata")))?;
+
+    let manifest_chrom = canonical_chrom_label(chrom);
+    let file_name = format!("{manifest_chrom}.parquet");
+    let entry = ChromDatasetEntry::new(&manifest_chrom, &file_name, rows);
+    update_manifest_atomic(&entity_dir, &manifest_chrom, Some(entry))?;
+    log::info!("Keeping the existing shard '{}'", shard_path.display());
+
+    Ok(DistributedCacheBuildResult {
+        entity: target.name().to_string(),
+        chrom: chrom.to_string(),
+        cache_version,
+        rows,
+        file_bytes,
+        total_s: t0.elapsed().as_secs_f64(),
+        warm_pass_s: 0.0,
+        write_pass_s: 0.0,
+        output_path: shard_path.display().to_string(),
+        skipped: true,
+    })
 }
 
 /// Build one chromosome Parquet shard using `datafusion-distributed` to fan out
@@ -253,9 +337,8 @@ pub async fn build_distributed_cache_chrom(
     let desired_tasks = worker_urls.len().max(1);
     let total_partitions = desired_tasks * partitions_per_task.max(1);
 
-    let entity_dir = PathBuf::from(output_dir).join(entity);
+    let (entity_dir, shard_path) = output_dir_and_shard(output_dir, entity, chrom);
     let file_name = format!("{manifest_chrom}.parquet");
-    let shard_path = entity_dir.join(&file_name);
 
     if shard_path.exists() && !overwrite {
         return Err(DataFusionError::Execution(format!(
@@ -509,6 +592,12 @@ pub async fn build_distributed_cache_chrom(
                 chrom,
             )
             .await?;
+            {
+                let state = ctx.state_ref();
+                let mut state = state.write();
+                let config = state.config().clone().with_batch_size(SIFT_BATCH_ROWS);
+                *state.config_mut() = config;
+            }
             let frame = ctx
                 .sql(&translation_dedup_query(table_name, &source_chrom))
                 .await?
@@ -729,6 +818,7 @@ pub async fn build_distributed_cache_chrom(
         warm_pass_s,
         write_pass_s,
         output_path: shard_path.display().to_string(),
+        skipped: false,
     })
 }
 

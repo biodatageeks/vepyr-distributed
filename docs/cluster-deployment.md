@@ -110,7 +110,8 @@ W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http:/
   --chrom 1 \
   --partitions-per-task 2
 
-# Translation entities: translation_core and translation_sift (one JSON report each)
+# Translation entities: translation_core and translation_sift (one JSON report each).
+# Repeat the command after an interrupted run: a finished dataset is kept.
 /data/bin/vepyr_coord build-cache \
   --workers "$W4" \
   --raw-cache /data/raw_cache/homo_sapiens_merged/116_GRCh38 \
