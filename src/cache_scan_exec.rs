@@ -155,51 +155,14 @@ impl EnsemblCacheScanExec {
     }
 }
 
-impl DisplayAs for EnsemblCacheScanExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(
-            f,
-            "EnsemblCacheScanExec(entity={}, chrom={:?}, total_partitions={}, tasks={}, partitions_per_task={})",
-            self.config.entity_kind,
-            self.config.chrom_filter,
-            self.config.total_partitions,
-            self.config.desired_tasks,
-            self.config.partitions_per_task
-        )
-    }
-}
-
-impl ExecutionPlan for EnsemblCacheScanExec {
-    fn name(&self) -> &str {
-        "EnsemblCacheScanExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.plan_properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        _: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(self)
-    }
-
-    fn execute(
+impl EnsemblCacheScanExec {
+    /// [`ExecutionPlan::execute`] with `batch_rows` rows per scan batch. The
+    /// session options of the coordinator do not reach the workers' scans.
+    pub(crate) fn execute_with_batch_rows(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
+        batch_rows: usize,
     ) -> Result<SendableRecordBatchStream> {
         let dist_ctx = DistributedTaskContext::from_ctx(&context);
         check_task_layout(
@@ -215,7 +178,7 @@ impl ExecutionPlan for EnsemblCacheScanExec {
             let result: Result<SendableRecordBatchStream> = async {
                 let provider = build_local_ensembl_provider(&cfg)?;
                 let local_session_cfg =
-                    SessionConfig::new().with_target_partitions(cfg.total_partitions.max(1));
+                    SessionConfig::new().with_target_partitions(cfg.total_partitions.max(1)).with_batch_size(batch_rows);
                 let local_ctx = SessionContext::new_with_config(local_session_cfg);
                 let state = local_ctx.state();
 
@@ -289,6 +252,57 @@ impl ExecutionPlan for EnsemblCacheScanExec {
             self.schema(),
             stream,
         )))
+    }
+}
+
+impl DisplayAs for EnsemblCacheScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+        write!(
+            f,
+            "EnsemblCacheScanExec(entity={}, chrom={:?}, total_partitions={}, tasks={}, partitions_per_task={})",
+            self.config.entity_kind,
+            self.config.chrom_filter,
+            self.config.total_partitions,
+            self.config.desired_tasks,
+            self.config.partitions_per_task
+        )
+    }
+}
+
+impl ExecutionPlan for EnsemblCacheScanExec {
+    fn name(&self) -> &str {
+        "EnsemblCacheScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.plan_properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let batch_rows = SessionConfig::new().batch_size();
+        self.execute_with_batch_rows(partition, context, batch_rows)
     }
 }
 

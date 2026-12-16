@@ -8,7 +8,7 @@
 2. **Intra-chromosome horizontal scaling**: Generalizes VEPYR's existing byte-balanced intra-chromosome partitioners across cluster nodes so that even a single large chromosome (`chr1`) scales horizontally across $M$ machines.
 3. **Bounded coordinator memory**:
    - **Distributed annotation (`annotate`)** and **`variation` Phase 2 splicing** stream Arrow Flight frames directly to per-partition spool files under `std::env::temp_dir()` (set `TMPDIR` to a disk-backed volume if `/tmp` is `tmpfs`), keeping coordinator RAM bounded even for 30 GB whole-genome VCF outputs and 2.5 GB `variation` Parquet shards.
-   - **Non-transcript context entities** (`exon`, `regulatory`, `motif`, `translation_core`) stream sorted batches directly into `ContextParquetShardWriter` without buffering the whole chromosome in RAM, and `translation_sift` streams its key-ordered rows into the point-lookup Parquet writer.
+   - **Non-transcript context entities** (`exon`, `regulatory`, `motif`, `translation_core`) stream sorted batches directly into `ContextParquetShardWriter` without buffering the whole chromosome in RAM, and `translation_sift` splices Parquet parts written by the workers.
    - **Exceptions by design**: `variation` Phase 1 collects the deduplicated `warm_starts` position set (`BTreeSet<i64>`) on the coordinator before broadcasting it, and `transcript` buffers sorted single-chromosome batches on the coordinator to assign deterministic `transcript_uid` values across all sorted `stable_id`s.
 4. **Deterministic outputs & parity**:
    - **Annotation VCF output** is bit-exact (identical uncompressed VCF body SHA-256) across worker counts $M$ and partition counts $P$, matching single-node VEPYR and Ensembl VEP 116.
@@ -28,7 +28,8 @@ VepExtensionEnvelope (Prost)
  ├── kind = 1  ──► VepAnnotateExec        (JSON config + per-task BalancedPartitionSpec slices)
  ├── kind = 2  ──► EnsemblCacheScanExec   (JSON EnsemblScanConfig)
  ├── kind = 3  ──► VepVariationBuildExec  ([4B meta_len][JSON VariationBuildMeta][delta+zstd warm_starts])
- └── kind = 4  ──► SiftPositionScanExec   (JSON EnsemblScanConfig of the wrapped translation scan)
+ ├── kind = 4  ──► SiftPositionScanExec   (JSON EnsemblScanConfig + range labels, zstd transcript ids)
+ └── kind = 5  ──► SiftShardExec          (JSON shard schema metadata; one input)
 ```
 
 On the coordinator (`src/lib.rs`), `SessionStateBuilder` registers:
@@ -94,27 +95,31 @@ Ensembl stores context entities as 1 Mb Perl Storable region files per chromosom
 `translation_core` uses the same plan with the single-node translation dedup query (one row per `(chrom, transcript_id)`, lowest source region first, `ORDER BY chrom, transcript_id`), projected to `translation_core_schema` above the `ORDER BY`, so the SIFT/PolyPhen matrices are pruned at the worker scan. `--entity translation` builds `translation_core` and then `translation_sift`, as `vepyr.build_cache(entity="translation")` does. Without `--overwrite` it keeps a dataset whose shard already exists and builds the missing one, so an interrupted run can be repeated; the run is refused when both exist.
 
 ### Path A': `translation_sift`
-Single-node vepyr explodes each translation's SIFT/PolyPhen matrices into one row per protein position, keyed by `key = (transcript_uid << 32) | position`, and sorts the whole chromosome by `key` in memory before writing a point-lookup shard. Shipping the raw `List<Struct>` prediction matrices between workers would move about ten times the bytes of the encoded output, so the encoding moves to the workers and the global sort becomes a merge:
+Single-node vepyr explodes each translation's SIFT/PolyPhen matrices into one row per protein position, keyed by `key = (transcript_uid << 32) | position`, and sorts the whole chromosome by `key` in memory before writing a point-lookup shard. Here the workers do all of that for one contiguous key range per partition, and the coordinator only splices their Parquet parts:
 
 ```text
-┌───── DistributedExec (Coordinator: key = uid<<32|position, strict-increase check, point-lookup writer)
-│ SortPreservingMergeExec (chrom, transcript_id)
+┌───── DistributedExec (Coordinator: spool + splice parts in range order, key order check)
+│ CoalescePartitionsExec
 │   [Stage 2] => NetworkCoalesceExec
 └──────────────────────────────────────────────────
-  ┌───── Stage 2 ── tasks=M (vepyr_worker nodes)
-  │ SortExec (chrom, transcript_id) ◄── FilterExec (_rn = 1) ◄── BoundedWindowAggExec(PARTITION BY chrom, transcript_id)
+  ┌───── Stage 2 ── tasks=M, partitions=k (vepyr_worker nodes)
+  │ SiftShardExec ── keep one copy per transcript, sort the range, write Parquet (zstd, page index)
   │   [Stage 1] => NetworkShuffleExec
   └──────────────────────────────────────────────────
     ┌───── Stage 1 ── tasks=M, partitions=M*k (vepyr_worker nodes)
-    │ RepartitionExec(Hash([chrom, transcript_id]))
+    │ RepartitionExec(Hash([range_label]))
     │   SiftPositionScanExec ── EnsemblCacheScanExec(translation, chrom)
     │     prediction matrices → sift_positions: List<(position, v2 sift blob, v2 poly blob)>
     └──────────────────────────────────────────────────
 ```
 
-1. `SiftPositionScanExec` wraps the translation scan on each worker and replaces `sift_predictions` + `polyphen_predictions` with `sift_positions`, one entry per protein position in the single-node v2 blob layout.
-2. The single-node dedup query runs over these compact rows, so the shuffle, the window and the per-partition sort run on the workers.
-3. `transcript_uid` is the rank of the chromosome's sorted unique transcript `stable_id`s (a distributed `SELECT DISTINCT stable_id` over the transcript entity, as the transcript shard assigns it). Byte order of `transcript_id` is therefore `key` order, and the merged stream is already sorted by `key`. The coordinator turns each row into `(key, sift, poly)` rows, checks that keys strictly increase (an error otherwise, never an unsorted shard), and streams them into the single-node writer properties (`point_lookup_writer_properties`, `key` as the sort column). Rows of this plan are whole transcripts (tens of KB each, up to about 3 MB for TTN), so it runs with 256-row batches instead of DataFusion's 8192. The coordinator does not buffer the chromosome, but it holds the batches in flight from every merged partition and the open row group: measured peak RSS is 1.5 GB for `chr22` and 4.6 GB for `chr1` (merged 116, 2 workers, 4 partitions per task).
+1. `transcript_uid` is the rank of the chromosome's sorted unique transcript `stable_id`s, from a distributed `SELECT DISTINCT stable_id` over the transcript entity (as the transcript shard assigns it). The coordinator broadcasts the sorted ids, zstd-compressed, in the plan.
+2. The ids are cut into `M*k` contiguous ranges of equal transcript counts. `datafusion-distributed` shuffles by hash only, so each range gets a label chosen to hash to its own partition. The labels affect only the balance, never the result.
+3. `SiftPositionScanExec` wraps the translation scan. It replaces `sift_predictions` + `polyphen_predictions` with `sift_positions`, one entry per protein position in the single-node v2 blob layout, which is about a tenth of the raw lists. It scans 256 rows per batch: with DataFusion's 8192 the scan builds multi-GB prediction lists and spends a third of its CPU copying them as they grow.
+4. `SiftShardExec` picks the same copy of a duplicated transcript as the single-node dedup SQL, and writes each range as a Parquet part with the single-node writer properties (`point_lookup_writer_properties`, `key` as the sort column). `ParquetChunkSink` sends the part while it is being written.
+5. The coordinator splices the parts in range order without decompressing them. Keys must strictly increase within a part and across row groups; anything else is an error, never an unsorted shard.
+
+The rows equal the single-node shard in file order. Row group boundaries differ, as each range starts a new row group.
 
 ### Cache Root Files
 Before writing any shard, every build refreshes `reference_policy.json` (`schema_version`, `cache_source_type`, `cache_version`, `bam_edited` from the raw cache's `info.txt`) and copies `chr_synonyms.txt` into the output root, mirroring the single-node `CacheReferencePolicy::preserve` and `preserve_chromosome_synonyms`: an existing policy from a different native cache, or an existing shard whose metadata contradicts it, stops the build; a raw cache without `chr_synonyms.txt` removes a stale copy.

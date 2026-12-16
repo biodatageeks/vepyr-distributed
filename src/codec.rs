@@ -1,6 +1,6 @@
 //! Custom `PhysicalExtensionCodec` for serializing `VepAnnotateExec`,
-//! `EnsemblCacheScanExec`, `VepVariationBuildExec` and `SiftPositionScanExec`
-//! across Arrow Flight gRPC boundaries in `datafusion-distributed`.
+//! `EnsemblCacheScanExec`, `VepVariationBuildExec`, `SiftPositionScanExec` and
+//! `SiftShardExec` across Arrow Flight gRPC boundaries in `datafusion-distributed`.
 
 use datafusion::common::{Result, internal_err};
 use datafusion::execution::TaskContext;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::annotate_exec::VepAnnotateExec;
 use crate::cache_scan_exec::EnsemblCacheScanExec;
-use crate::translation_sift::SiftPositionScanExec;
+use crate::translation_sift::{SiftPositionScanExec, SiftShardExec};
 use crate::variation_build_exec::VepVariationBuildExec;
 
 /// Bump whenever coordinator and workers must agree on a behaviour change, so a
@@ -24,6 +24,7 @@ const TAG_VEP_ANNOTATE: u32 = 1;
 const TAG_ENSEMBL_SCAN: u32 = 2;
 const TAG_VARIATION_BUILD: u32 = 3;
 const TAG_SIFT_POSITION_SCAN: u32 = 4;
+const TAG_SIFT_SHARD: u32 = 5;
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct VepExtensionEnvelope {
@@ -60,13 +61,16 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
         _ctx: &TaskContext,
         _proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let env = decode_envelope(buf)?;
+        if env.kind == TAG_SIFT_SHARD {
+            return SiftShardExec::decode_payload(&env.payload, inputs);
+        }
         if !inputs.is_empty() {
             return internal_err!(
                 "VepDistributedCodec leaf plans expect 0 inputs, got {}",
                 inputs.len()
             );
         }
-        let env = decode_envelope(buf)?;
         match env.kind {
             TAG_VEP_ANNOTATE => VepAnnotateExec::decode_payload(&env.payload),
             TAG_ENSEMBL_SCAN => EnsemblCacheScanExec::decode_payload(&env.payload),
@@ -100,6 +104,12 @@ impl PhysicalExtensionCodec for VepDistributedCodec {
             VepExtensionEnvelope {
                 kind: TAG_SIFT_POSITION_SCAN,
                 payload: sift.encode_payload()?,
+                protocol_version: CURRENT_PROTOCOL_VERSION,
+            }
+        } else if let Some(shard) = node.downcast_ref::<SiftShardExec>() {
+            VepExtensionEnvelope {
+                kind: TAG_SIFT_SHARD,
+                payload: shard.encode_payload()?,
                 protocol_version: CURRENT_PROTOCOL_VERSION,
             }
         } else if let Some(vbuild) = node.downcast_ref::<VepVariationBuildExec>() {
