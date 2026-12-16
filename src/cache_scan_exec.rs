@@ -165,6 +165,11 @@ impl EnsemblCacheScanExec {
         batch_rows: usize,
     ) -> Result<SendableRecordBatchStream> {
         let dist_ctx = DistributedTaskContext::from_ctx(&context);
+        check_task_layout(
+            "EnsemblCacheScanExec",
+            dist_ctx.task_count,
+            self.config.desired_tasks,
+        )?;
         let global_part = dist_ctx.task_index * self.config.partitions_per_task.max(1) + partition;
         let cfg = self.config.clone();
         let out_schema = Arc::clone(&self.schema);
@@ -365,6 +370,26 @@ impl TableProvider for DistributedEnsemblTableProvider {
     }
 }
 
+/// Fails a build partition whose plan runs as a different number of tasks
+/// than the partition layout assumes. Each task builds
+/// `partitions_per_task` of `desired_tasks * partitions_per_task` partitions,
+/// so a plan the distributed planner ran as fewer tasks (for instance on
+/// the coordinator alone, with no network boundary) would build only part
+/// of the chromosome and still report success.
+pub(crate) fn check_task_layout(
+    exec: &str,
+    task_count: usize,
+    desired_tasks: usize,
+) -> datafusion::common::Result<()> {
+    if task_count == desired_tasks.max(1) {
+        return Ok(());
+    }
+    Err(datafusion::common::DataFusionError::Execution(format!(
+        "{exec} runs as {task_count} task(s) but its partitions are laid out for \
+         {desired_tasks}; the build would miss part of the chromosome"
+    )))
+}
+
 pub fn ensembl_scan_desired_task_count_handler(
     ev: DesiredTaskCountEvent,
 ) -> Option<Result<DesiredTaskCountEventResponse>> {
@@ -404,4 +429,18 @@ pub fn ensembl_scan_scale_up_leaf_node_handler(
     Some(Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(
         EnsemblCacheScanExec::new(cfg, exec.schema()),
     ))))
+}
+
+#[cfg(test)]
+mod task_layout_tests {
+    use super::check_task_layout;
+
+    #[test]
+    fn a_plan_run_as_fewer_tasks_than_its_layout_is_an_error() {
+        assert!(check_task_layout("Exec", 2, 2).is_ok());
+        assert!(check_task_layout("Exec", 1, 1).is_ok());
+        let error = check_task_layout("Exec", 1, 2).unwrap_err().to_string();
+        assert!(error.contains("1 task(s)"), "{error}");
+        assert!(error.contains("laid out for 2"), "{error}");
+    }
 }

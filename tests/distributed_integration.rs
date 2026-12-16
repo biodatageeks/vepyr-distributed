@@ -295,6 +295,71 @@ async fn two_worker_variation_build_matches_single_node_and_respects_cache_versi
 
 /// The `#CHROM` line `vepyr_coord` writes, built from the input VCF the way
 /// the coordinator opens it (no INFO or FORMAT fields projected).
+/// With one partition per task, the leaf of the plan has a single output
+/// partition, so DataFusion needs no `CoalescePartitionsExec` above it and
+/// the distributed planner inserts no network boundary: the plan runs on
+/// the coordinator as task 0 of 1. The build must still cover every source
+/// partition instead of silently writing only task 0's share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_build_with_one_partition_per_task_keeps_every_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw_root = tmp.path().join("raw_115_GRCh38");
+    write_synthetic_variation_raw_cache(&raw_root, 2_500);
+    let fixture = fixture_vep115_dir();
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    let one_per_task = build_distributed_cache_chrom(
+        &workers,
+        raw_root.to_str().unwrap(),
+        tmp.path().join("ppt1").to_str().unwrap(),
+        "variation",
+        "merged",
+        "22",
+        1,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(one_per_task.rows, 2_500);
+
+    for entity in ["transcript", "exon", "regulatory"] {
+        let build = |ppt: usize, out: &str| {
+            let out = tmp.path().join(out);
+            let workers = workers.clone();
+            let raw = fixture.to_str().unwrap().to_string();
+            async move {
+                build_distributed_cache_chrom(
+                    &workers,
+                    &raw,
+                    out.to_str().unwrap(),
+                    entity,
+                    "ensembl",
+                    "22",
+                    ppt,
+                    None,
+                    true,
+                    false,
+                )
+                .await
+                .unwrap()
+                .rows
+            }
+        };
+        let two = build(2, "ctx_ppt2").await;
+        let one = build(1, "ctx_ppt1").await;
+        assert!(two > 0, "{entity}: the fixture has rows");
+        assert_eq!(one, two, "{entity}: one partition per task lost rows");
+    }
+
+    h1.abort();
+    h2.abort();
+}
+
 fn coordinator_column_line(vcf: &Path) -> String {
     use datafusion::datasource::TableProvider;
     let provider = VcfTableProvider::new(
