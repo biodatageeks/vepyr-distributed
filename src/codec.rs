@@ -18,8 +18,10 @@ use crate::variation_build_exec::VepVariationBuildExec;
 /// Bump whenever coordinator and workers must agree on a behaviour change, so a
 /// mixed-version cluster fails at plan decoding instead of writing output with
 /// mismatched parts. 2: workers write multisample `genotypes` columns, which
-/// the coordinator's `#CHROM` line declares.
-const CURRENT_PROTOCOL_VERSION: u32 = 2;
+/// the coordinator's `#CHROM` line declares. 3: `SiftPositionScanExec` carries
+/// the transcript ranges, and workers write the `translation_sift` Parquet parts
+/// (`SiftShardExec`).
+const CURRENT_PROTOCOL_VERSION: u32 = 3;
 const TAG_VEP_ANNOTATE: u32 = 1;
 const TAG_ENSEMBL_SCAN: u32 = 2;
 const TAG_VARIATION_BUILD: u32 = 3;
@@ -135,15 +137,18 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_protocol_version() {
-        let env = VepExtensionEnvelope {
-            kind: TAG_VEP_ANNOTATE,
-            payload: vec![],
-            protocol_version: CURRENT_PROTOCOL_VERSION + 1,
-        };
-        let mut buf = Vec::new();
-        env.encode(&mut buf).unwrap();
+        // 2 is the last version with the old `SiftPositionScanExec` payload.
+        for protocol_version in [2, CURRENT_PROTOCOL_VERSION + 1] {
+            let env = VepExtensionEnvelope {
+                kind: TAG_SIFT_POSITION_SCAN,
+                payload: vec![],
+                protocol_version,
+            };
+            let mut buf = Vec::new();
+            env.encode(&mut buf).unwrap();
 
-        let err = decode_envelope(&buf).unwrap_err();
-        assert!(err.to_string().contains("protocol_version mismatch"));
+            let err = decode_envelope(&buf).unwrap_err();
+            assert!(err.to_string().contains("protocol_version mismatch"));
+        }
     }
 }
