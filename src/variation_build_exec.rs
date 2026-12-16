@@ -262,6 +262,11 @@ impl ExecutionPlan for VepVariationBuildExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let dist_ctx = DistributedTaskContext::from_ctx(&context);
+        crate::cache_scan_exec::check_task_layout(
+            "VepVariationBuildExec",
+            dist_ctx.task_count,
+            self.config.meta.desired_tasks,
+        )?;
         let global_part =
             dist_ctx.task_index * self.config.meta.partitions_per_task.max(1) + partition;
         let cfg = self.config.clone();

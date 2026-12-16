@@ -125,7 +125,21 @@ pub async fn build_distributed_cache_chrom(
     let source_chrom = chrom.strip_prefix("chr").unwrap_or(chrom).to_string();
     let manifest_chrom = canonical_chrom_label(chrom);
     let desired_tasks = worker_urls.len().max(1);
-    let total_partitions = desired_tasks * partitions_per_task.max(1);
+    // With one partition per task the plan's leaf has a single output
+    // partition, so DataFusion needs no `CoalescePartitionsExec` above it and
+    // the distributed planner inserts no network boundary: the whole plan
+    // runs on the coordinator as task 0 of 1, and only task 0's share of the
+    // chromosome would be built. Two partitions per task keep the boundary.
+    let partitions_per_task = if desired_tasks > 1 && partitions_per_task < 2 {
+        log::warn!(
+            "partitions_per_task={partitions_per_task} with {desired_tasks} workers would run \
+             on the coordinator alone; using 2 partitions per task"
+        );
+        2
+    } else {
+        partitions_per_task.max(1)
+    };
+    let total_partitions = desired_tasks * partitions_per_task;
 
     let entity_dir = PathBuf::from(output_dir).join(entity);
     std::fs::create_dir_all(&entity_dir).map_err(|e| {
