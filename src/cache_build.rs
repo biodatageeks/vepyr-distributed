@@ -19,11 +19,10 @@ use datafusion_bio_function_vep::cache::manifest::{
 use datafusion_bio_function_vep::cache::schema::with_cache_identity_metadata;
 use datafusion_bio_function_vep::parquet_cache::scan::ContextParquetShardWriter;
 use datafusion_bio_function_vep::parquet_cache::write::{
-    point_lookup_writer_properties, variation_output_schema,
+    point_lookup_writer_properties, variation_output_schema, variation_writer_properties,
 };
 use datafusion_distributed::display_plan_ascii;
 use futures::StreamExt;
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -34,13 +33,12 @@ use crate::cache_metadata::preserve_root_metadata;
 use crate::cache_scan_exec::{
     DistributedEnsemblTableProvider, EnsemblScanConfig, parse_cache_source_type,
 };
+use crate::parquet_chunks::collect_parquet_chunks;
 use crate::translation_sift::{
-    SIFT_POSITIONS_COLUMN, SiftPositionTableProvider, explode_sift_positions,
-    translation_sift_output_schema,
+    SiftShardTableProvider, check_key_order, translation_sift_output_schema,
 };
 use crate::variation_build_exec::{
-    VariationBuildConfig, VariationBuildMeta, VepVariationBuildTableProvider,
-    collect_variation_chunks_to_parquet, compress_warm_starts,
+    VariationBuildConfig, VariationBuildMeta, VepVariationBuildTableProvider, compress_warm_starts,
 };
 use crate::{TempFileGuard, build_coordinator_context, ensure_plan_uses_workers};
 
@@ -62,11 +60,6 @@ pub struct DistributedCacheBuildResult {
     /// The shard already existed and was kept; nothing was built.
     pub skipped: bool,
 }
-
-/// Rows per batch of the `translation_sift` plan. A row holds every position of
-/// one translation (tens of KB, up to about 3 MB for TTN), so DataFusion's
-/// default of 8192 rows would put hundreds of MB in each coordinator batch.
-const SIFT_BATCH_ROWS: usize = 256;
 
 /// A Parquet dataset written by `build-cache`, one directory per entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,12 +377,7 @@ pub async fn build_distributed_cache_chrom(
     })?;
 
     let table_name = "ensembl_src";
-    if target == CacheEntity::TranslationSift {
-        ctx.register_table(
-            table_name,
-            Arc::new(SiftPositionTableProvider::try_new(scan_cfg.clone())?),
-        )?;
-    } else {
+    if target != CacheEntity::TranslationSift {
         ctx.register_table(
             table_name,
             Arc::new(DistributedEnsemblTableProvider::try_new(scan_cfg.clone())?),
@@ -535,8 +523,13 @@ pub async fn build_distributed_cache_chrom(
                 );
             }
             let stream = datafusion::physical_plan::execute_stream(plan, build_ctx.task_ctx())?;
-            let (total_rows, _wire_bytes) =
-                collect_variation_chunks_to_parquet(stream, &shard_path, out_schema).await?;
+            let (total_rows, _wire_bytes) = collect_parquet_chunks(
+                stream,
+                &shard_path,
+                &variation_writer_properties(&out_schema),
+                |_| Ok(()),
+            )
+            .await?;
             total_rows
         }
         CacheEntity::TranslationCore => {
@@ -581,9 +574,9 @@ pub async fn build_distributed_cache_chrom(
             write_context_stream(stream, out_schema, &shard_path).await?
         }
         CacheEntity::TranslationSift => {
-            // Same uid map as the transcript shard: rank of the sorted unique
+            // Same uids as the transcript shard: rank of the sorted unique
             // transcript `stable_id`s of this chromosome.
-            let uid_map = distributed_transcript_uid_map(
+            let transcript_ids = distributed_transcript_ids(
                 &ctx,
                 &scan_cfg,
                 &source_chrom,
@@ -592,17 +585,19 @@ pub async fn build_distributed_cache_chrom(
                 chrom,
             )
             .await?;
-            {
-                let state = ctx.state_ref();
-                let mut state = state.write();
-                let config = state.config().clone().with_batch_size(SIFT_BATCH_ROWS);
-                *state.config_mut() = config;
-            }
-            let frame = ctx
-                .sql(&translation_dedup_query(table_name, &source_chrom))
+            ctx.register_table(
+                "sift_parts",
+                Arc::new(SiftShardTableProvider::try_new(
+                    scan_cfg.clone(),
+                    &transcript_ids,
+                    &cache_version,
+                )?),
+            )?;
+            let plan = ctx
+                .sql("SELECT part_idx, tier, seq, rows, pq_chunk FROM sift_parts")
                 .await?
-                .select_columns(&["transcript_id", SIFT_POSITIONS_COLUMN])?;
-            let plan = frame.create_physical_plan().await?;
+                .create_physical_plan()
+                .await?;
             ensure_plan_uses_workers(&plan, worker_urls.len())?;
             if show_plan {
                 println!(
@@ -611,47 +606,19 @@ pub async fn build_distributed_cache_chrom(
                 );
             }
             let out_schema = translation_sift_output_schema(
-                plan.schema().metadata(),
+                provider_schema.metadata(),
                 cache_source_type,
                 &cache_version,
             );
-            let mut stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?;
-            let tmp_guard = TempFileGuard::sibling_of(&shard_path);
-            let mut writer: Option<ArrowWriter<std::fs::File>> = None;
-            let mut last_key = None;
-            let mut rows_written = 0usize;
-            while let Some(batch) = stream.next().await {
-                let out = explode_sift_positions(&batch?, &uid_map, &out_schema, &mut last_key)?;
-                if out.num_rows() == 0 {
-                    continue;
-                }
-                let w = match writer.as_mut() {
-                    Some(w) => w,
-                    None => {
-                        // Upstream `write_sift_parquet`: no dictionary, page
-                        // index, `key` declared as the sort column.
-                        let props = point_lookup_writer_properties(&out_schema, &["key"]);
-                        let file = std::fs::File::create(tmp_guard.path()).map_err(|e| {
-                            DataFusionError::Execution(format!(
-                                "create parquet '{}': {e}",
-                                tmp_guard.path().display()
-                            ))
-                        })?;
-                        writer.insert(ArrowWriter::try_new(
-                            file,
-                            Arc::clone(&out_schema),
-                            Some(props),
-                        )?)
-                    }
-                };
-                w.write(&out)?;
-                rows_written += out.num_rows();
-            }
-            if let Some(w) = writer {
-                w.close()?;
-                tmp_guard.persist(&shard_path)?;
-            }
-            rows_written
+            let stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?;
+            let (rows, _wire_bytes) = collect_parquet_chunks(
+                stream,
+                &shard_path,
+                &point_lookup_writer_properties(&out_schema, &["key"]),
+                check_key_order,
+            )
+            .await?;
+            rows
         }
         CacheEntity::Transcript
         | CacheEntity::Exon
@@ -868,17 +835,18 @@ fn assign_transcript_uids(mut ids: Vec<String>) -> HashMap<String, u32> {
         .collect()
 }
 
-/// The `transcript_uid` map of one chromosome, from a distributed scan of the
-/// transcript entity (`SELECT DISTINCT stable_id`), so `translation_sift` keys
-/// agree with the `transcript_uid` column of the transcript shard.
-async fn distributed_transcript_uid_map(
+/// The sorted unique transcript `stable_id`s of one chromosome, from a
+/// distributed `SELECT DISTINCT` over the transcript entity. The index of an id
+/// is its `transcript_uid`, so `translation_sift` keys agree with the
+/// `transcript_uid` column of the transcript shard.
+async fn distributed_transcript_ids(
     ctx: &datafusion::prelude::SessionContext,
     translation_scan: &EnsemblScanConfig,
     source_chrom: &str,
     num_workers: usize,
     show_plan: bool,
     chrom: &str,
-) -> Result<HashMap<String, u32>> {
+) -> Result<Vec<String>> {
     let mut tx_cfg = translation_scan.clone();
     tx_cfg.entity_kind = CacheEntity::Transcript.source_name().to_string();
     tx_cfg.projection = None;
@@ -914,7 +882,9 @@ async fn distributed_transcript_uid_map(
             }
         }
     }
-    Ok(assign_transcript_uids(ids))
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 fn sql_escape_literal(value: &str) -> String {
@@ -931,7 +901,7 @@ fn sql_escape_literal(value: &str) -> String {
 /// that do not parse. The outer ORDER BY gives the shard a total order (one row
 /// per `(chrom, transcript_id)`), which the distributed plan keeps with a
 /// sort-preserving merge.
-fn translation_dedup_query(table_name: &str, source_chrom: &str) -> String {
+pub(crate) fn translation_dedup_query(table_name: &str, source_chrom: &str) -> String {
     let region_start = format!(
         "(CAST(FLOOR((start - 1) / {VEP_CACHE_REGION_SIZE_BP}.0) AS BIGINT) * {VEP_CACHE_REGION_SIZE_BP} + 1)"
     );

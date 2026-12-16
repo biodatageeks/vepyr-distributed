@@ -1405,11 +1405,21 @@ async fn two_worker_translation_entities_match_single_node_rows_order_and_layout
 
         // Row groups and declared sort order: none for translation_core, `key`
         // for the point-lookup translation_sift shard.
-        assert_eq!(
-            row_group_layout(&dist_path),
-            row_group_layout(&single_path),
-            "{entity} row groups and sorting_columns"
-        );
+        // Each worker writes its own key ranges of translation_sift, so that
+        // shard has more row groups than the single-node one.
+        let (dist_groups, single_groups) =
+            (row_group_layout(&dist_path), row_group_layout(&single_path));
+        if entity == "translation_core" {
+            assert_eq!(dist_groups, single_groups, "{entity} row groups");
+        } else {
+            assert!(
+                dist_groups.len() > 1,
+                "the fixture must cover several parts"
+            );
+            let rows = |groups: &[(i64, _)]| groups.iter().map(|g| g.0).sum::<i64>();
+            assert_eq!(rows(&dist_groups), rows(&single_groups));
+            assert!(dist_groups.iter().all(|g| g.1 == single_groups[0].1));
+        }
 
         // Both shards have a total order (one row per transcript_id, unique
         // u64 keys), so the rows must match in file order.

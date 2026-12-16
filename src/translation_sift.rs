@@ -1,5 +1,5 @@
-//! Distributed `translation_sift` build: SIFT/PolyPhen blobs are encoded on the
-//! workers, then deduplicated, ordered and keyed for the coordinator's writer.
+//! Distributed `translation_sift` build: the workers encode, deduplicate, order
+//! and write the shard, and the coordinator splices their Parquet parts.
 //!
 //! Upstream single-node `build_parquet_translation_sift_chrom` reads every
 //! translation row with its raw `sift_predictions` / `polyphen_predictions`
@@ -7,28 +7,30 @@
 //! protein position, and then sorts the whole chromosome by
 //! `key = (transcript_uid << 32) | position` in memory.
 //!
-//! Shipping the raw prediction lists between workers would move roughly ten
-//! times the bytes of the encoded output, so the work is split differently here:
+//! Here the key space is cut into one contiguous range of `transcript_uid`s per
+//! partition ([`TranscriptRanges`]), and the work is split as follows:
 //!
-//! 1. [`SiftPositionScanExec`] wraps [`EnsemblCacheScanExec`] on the workers and
-//!    replaces the two prediction lists of each translation row with one
-//!    `sift_positions` list: one `(position, sift, poly)` entry per protein
-//!    position, already in the upstream v2 blob layout and in position order.
-//! 2. The coordinator runs the upstream translation dedup SQL over that compact
-//!    table. `datafusion-distributed` shuffles rows by `(chrom, transcript_id)`
-//!    across the workers, keeps one copy per transcript there, sorts each
-//!    partition by `transcript_id` and merges the sorted partitions.
-//! 3. [`explode_sift_positions`] turns the merged rows into `(key, sift, poly)`
-//!    rows on the coordinator. `transcript_uid` is the rank of the transcript
-//!    `stable_id` in byte order, so `transcript_id` order is `key` order: the
-//!    merged stream is already globally sorted by `key` and is written as it
-//!    arrives, with a strict-increase check instead of a whole-chromosome sort.
+//! 1. [`SiftPositionScanExec`] wraps [`EnsemblCacheScanExec`] on the workers. It
+//!    looks up each row's `transcript_uid` and range, and replaces the two
+//!    prediction lists with one `sift_positions` list: one `(position, sift,
+//!    poly)` entry per protein position, already in the upstream v2 blob layout
+//!    and in position order. Shipping the raw lists instead would move roughly
+//!    ten times the bytes.
+//! 2. `datafusion-distributed` shuffles these rows by range.
+//! 3. [`SiftShardExec`] keeps one copy per transcript (the choice of the upstream
+//!    dedup SQL), orders the transcripts of each range, and writes the range as
+//!    one Parquet part with the single-node writer properties.
+//! 4. The coordinator splices the parts in range order, which is `key` order,
+//!    without decompressing them
+//!    ([`collect_parquet_chunks`](crate::parquet_chunks::collect_parquet_chunks)).
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, Float32Array, Int32Array, ListArray, RecordBatch,
-    StringArray, StringViewArray, StructArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, BooleanArray, Float32Array, Int32Array,
+    Int64Array, ListArray, RecordBatch, StringArray, StringViewArray, StructArray, UInt32Array,
+    UInt64Array,
 };
 use arrow::buffer::OffsetBuffer;
+use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
@@ -36,13 +38,19 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::Time;
+use datafusion::physical_plan::repartition::BatchPartitioner;
+use datafusion::physical_plan::stream::{
+    RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
+};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion_bio_format_ensembl_cache::VEP_CACHE_REGION_SIZE_BP;
 use datafusion_bio_function_vep::cache::schema::with_cache_identity_metadata;
+use datafusion_bio_function_vep::parquet_cache::write::point_lookup_writer_properties;
 use datafusion_bio_function_vep::transcript_consequence::{CachedPredictions, CompactPrediction};
 use datafusion_distributed::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, ScaleUpLeafNodeEvent,
@@ -50,22 +58,27 @@ use datafusion_distributed::{
 };
 use datafusion_proto::protobuf::proto_error;
 use futures::StreamExt;
-use std::collections::HashMap;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::mpsc;
 
 use crate::cache_scan_exec::{
-    EnsemblCacheScanExec, EnsemblScanConfig, build_local_ensembl_provider, chrom_eq_filter_matches,
+    EnsemblCacheScanExec, EnsemblScanConfig, build_local_ensembl_provider,
 };
+use crate::parquet_chunks::{ParquetChunkSink, parquet_chunk_schema};
 
 /// Column replacing `sift_predictions` + `polyphen_predictions` in
 /// [`SiftPositionScanExec`] output.
 pub const SIFT_POSITIONS_COLUMN: &str = "sift_positions";
 
-/// Translation columns the dedup query and the encoder read. Every other column
-/// is pruned at the Storable scan.
+/// Translation columns the dedup and the encoder read. Every other column is
+/// pruned at the Storable scan.
 const SIFT_SCAN_COLUMNS: &[&str] = &[
-    "chrom",
     "start",
     "source_file",
     "transcript_id",
@@ -74,14 +87,13 @@ const SIFT_SCAN_COLUMNS: &[&str] = &[
     "polyphen_predictions",
 ];
 
-/// Columns passed through from the scan unchanged; `sift_positions` follows them.
-const SIFT_PASSTHROUGH_COLUMNS: &[&str] = &[
-    "chrom",
-    "start",
-    "source_file",
-    "transcript_id",
-    "cdna_coding_start",
-];
+/// Shuffle key: the [`TranscriptRanges`] label of the row's range.
+const RANGE_LABEL_COLUMN: &str = "range_label";
+
+/// Rows per batch of the Storable scan. A row holds the raw prediction lists of
+/// one translation, hundreds of KB for a long protein, so DataFusion's default
+/// of 8192 rows makes the scan build and repeatedly regrow multi-GB lists.
+const SIFT_SCAN_BATCH_ROWS: usize = 256;
 
 /// Flush a worker output batch once it holds this many position entries, so a
 /// batch of long proteins does not become one huge Flight message.
@@ -277,18 +289,130 @@ fn sift_positions_field() -> Field {
     Field::new(SIFT_POSITIONS_COLUMN, DataType::List(Arc::new(item)), false)
 }
 
-/// Output schema of [`SiftPositionScanExec`]: the pass-through columns from the
-/// translation scan followed by `sift_positions`, keeping the scan's metadata.
-pub fn sift_position_scan_schema(translation_schema: &Schema) -> Result<SchemaRef> {
-    let mut fields = Vec::with_capacity(SIFT_PASSTHROUGH_COLUMNS.len() + 1);
-    for name in SIFT_PASSTHROUGH_COLUMNS {
-        fields.push(translation_schema.field_with_name(name)?.clone());
+/// The chromosome's transcripts in `transcript_uid` order, cut into contiguous
+/// ranges of about equal transcript counts, one per shuffle partition.
+#[derive(Debug)]
+pub struct TranscriptRanges {
+    /// zstd-compressed, newline-separated sorted unique `stable_id`s; the line
+    /// number is the `transcript_uid`.
+    ids_zstd: Vec<u8>,
+    /// Shuffle label of each range. `datafusion-distributed` shuffles by hash
+    /// only, so the labels are chosen to hash to different partitions. Their
+    /// values affect only the balance: rows of a range share its label.
+    labels: Vec<u64>,
+    uids: OnceLock<HashMap<String, u32>>,
+}
+
+impl TranscriptRanges {
+    /// `sorted_ids` must be sorted and unique.
+    pub fn try_new(sorted_ids: &[String], num_ranges: usize) -> Result<Self> {
+        if let Some(id) = sorted_ids.iter().find(|id| id.contains('\n')) {
+            return Err(DataFusionError::Execution(format!(
+                "transcript stable_id {id:?} contains a line break"
+            )));
+        }
+        let ids_zstd = zstd::bulk::compress(sorted_ids.join("\n").as_bytes(), 3)
+            .map_err(|e| DataFusionError::Execution(format!("compress transcript ids: {e}")))?;
+        Ok(Self {
+            ids_zstd,
+            labels: range_labels(num_ranges.max(1))?,
+            uids: OnceLock::new(),
+        })
     }
-    fields.push(sift_positions_field());
-    Ok(Arc::new(Schema::new_with_metadata(
-        fields,
-        translation_schema.metadata().clone(),
-    )))
+
+    fn uids(&self) -> Result<&HashMap<String, u32>> {
+        if let Some(uids) = self.uids.get() {
+            return Ok(uids);
+        }
+        let bad = |e: String| DataFusionError::Execution(format!("transcript id list: {e}"));
+        let raw =
+            zstd::stream::decode_all(self.ids_zstd.as_slice()).map_err(|e| bad(e.to_string()))?;
+        let text = String::from_utf8(raw).map_err(|e| bad(e.to_string()))?;
+        let uids = text
+            .split_terminator('\n')
+            .enumerate()
+            .map(|(uid, id)| (id.to_string(), uid as u32))
+            .collect();
+        Ok(self.uids.get_or_init(|| uids))
+    }
+
+    fn range_of(&self, uid: u32, transcripts: usize) -> usize {
+        uid as usize * self.labels.len() / transcripts.max(1)
+    }
+}
+
+/// One label per range such that `hash(label) % n`, as `RepartitionExec`
+/// computes it, sends every range to its own partition.
+fn range_labels(n: usize) -> Result<Vec<u64>> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        RANGE_LABEL_COLUMN,
+        DataType::UInt64,
+        false,
+    )]));
+    let mut labels: Vec<Option<u64>> = vec![None; n];
+    let mut next = 0u64;
+    while labels.iter().any(Option::is_none) {
+        let candidates: Vec<u64> = (next..next + 64 * n as u64).collect();
+        next += candidates.len() as u64;
+        let column = Arc::new(UInt64Array::from(candidates)) as ArrayRef;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
+        BatchPartitioner::new_hash_partitioner(
+            vec![Arc::new(Column::new(RANGE_LABEL_COLUMN, 0))],
+            n,
+            Time::new(),
+        )?
+        .partition(batch, |partition, rows| {
+            if rows.num_rows() > 0 && labels[partition].is_none() {
+                labels[partition] = Some(
+                    rows.column(0)
+                        .as_primitive::<arrow::datatypes::UInt64Type>()
+                        .value(0),
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(labels.into_iter().flatten().collect())
+}
+
+/// Output schema of [`SiftPositionScanExec`]. `region_start`,
+/// `other_region`, `cdna_coding_start` and `source_file` order the copies of a
+/// transcript as the upstream dedup SQL does.
+fn sift_position_scan_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(RANGE_LABEL_COLUMN, DataType::UInt64, false),
+        Field::new("range", DataType::UInt32, false),
+        Field::new("transcript_uid", DataType::UInt32, false),
+        Field::new("region_start", DataType::Int64, true),
+        Field::new("other_region", DataType::Boolean, false),
+        Field::new("cdna_coding_start", DataType::Int64, true),
+        Field::new("source_file", DataType::Utf8, true),
+        sift_positions_field(),
+    ]))
+}
+
+/// `TRY_CAST(REGEXP_REPLACE(source_file, '^.*/([0-9]+)-[0-9]+\\.gz$', '$1') AS BIGINT)`
+/// of the upstream dedup SQL, for a path.
+fn source_region_start(source_file: &str) -> Option<i64> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (start, end) = source_file
+        .rsplit_once('/')?
+        .1
+        .strip_suffix(".gz")?
+        .split_once('-')?;
+    (digits(start) && digits(end)).then(|| start.parse().ok())?
+}
+
+/// Whether `source_file` is not the 1 Mb region file the transcript starts in.
+fn is_other_region(source_file: Option<&str>, start: Option<i64>) -> bool {
+    let (Some(file), Some(start)) = (source_file, start) else {
+        return true;
+    };
+    let region = (start - 1).div_euclid(VEP_CACHE_REGION_SIZE_BP) * VEP_CACHE_REGION_SIZE_BP + 1;
+    !file.ends_with(&format!(
+        "/{region}-{}.gz",
+        region + VEP_CACHE_REGION_SIZE_BP - 1
+    ))
 }
 
 fn sift_scan_projection(translation_schema: &Schema) -> Result<Vec<usize>> {
@@ -300,94 +424,131 @@ fn sift_scan_projection(translation_schema: &Schema) -> Result<Vec<usize>> {
 
 /// Turn a translation scan batch (projected to [`SIFT_SCAN_COLUMNS`]) into
 /// [`SiftPositionScanExec`] output batches, flushing every
-/// [`MAX_POSITIONS_PER_BATCH`] position entries.
-pub fn encode_sift_position_batch(
+/// [`MAX_POSITIONS_PER_BATCH`] position entries. A row without a transcript id
+/// is skipped, as upstream does.
+fn encode_sift_position_batch(
     batch: &RecordBatch,
+    ranges: &TranscriptRanges,
     out_schema: &SchemaRef,
 ) -> Result<Vec<RecordBatch>> {
-    let schema = batch.schema();
-    let passthrough: Vec<usize> = SIFT_PASSTHROUGH_COLUMNS
-        .iter()
-        .map(|name| schema.index_of(name))
-        .collect::<std::result::Result<_, _>>()?;
-    let sift_col = batch.column(schema.index_of("sift_predictions")?);
-    let poly_col = batch.column(schema.index_of("polyphen_predictions")?);
+    let uids = ranges.uids()?;
+    let column =
+        |name: &str| -> Result<&ArrayRef> { Ok(batch.column(batch.schema_ref().index_of(name)?)) };
+    let starts = cast(column("start")?, &DataType::Int64)?;
+    let starts = starts.as_primitive::<arrow::datatypes::Int64Type>();
+    let cdna = cast(column("cdna_coding_start")?, &DataType::Int64)?;
+    let cdna = cdna.as_primitive::<arrow::datatypes::Int64Type>();
+    let (files, transcripts) = (column("source_file")?, column("transcript_id")?);
+    let (sift_col, poly_col) = (column("sift_predictions")?, column("polyphen_predictions")?);
 
     let mut out = Vec::new();
-    let mut chunk_start = 0usize;
-    let mut offsets: Vec<i32> = vec![0];
-    let mut positions: Vec<i32> = Vec::new();
-    let mut sift_blobs: Vec<Vec<u8>> = Vec::new();
-    let mut poly_blobs: Vec<Vec<u8>> = Vec::new();
-
-    let flush = |end: usize,
-                 offsets: &mut Vec<i32>,
-                 positions: &mut Vec<i32>,
-                 sift_blobs: &mut Vec<Vec<u8>>,
-                 poly_blobs: &mut Vec<Vec<u8>>,
-                 start: usize|
-     -> Result<RecordBatch> {
-        let values = StructArray::try_new(
-            sift_positions_item_fields(),
-            vec![
-                Arc::new(Int32Array::from(std::mem::take(positions))) as ArrayRef,
-                Arc::new(BinaryArray::from_iter_values(std::mem::take(sift_blobs))) as ArrayRef,
-                Arc::new(BinaryArray::from_iter_values(std::mem::take(poly_blobs))) as ArrayRef,
-            ],
-            None,
-        )?;
-        let list_field = match sift_positions_field().data_type() {
-            DataType::List(item) => Arc::clone(item),
-            _ => unreachable!("sift_positions is a list"),
-        };
-        let list = ListArray::try_new(
-            list_field,
-            OffsetBuffer::new(std::mem::replace(offsets, vec![0]).into()),
-            Arc::new(values),
-            None,
-        )?;
-        let mut columns: Vec<ArrayRef> = passthrough
-            .iter()
-            .map(|&idx| batch.column(idx).slice(start, end - start))
-            .collect();
-        columns.push(Arc::new(list));
-        Ok(RecordBatch::try_new(Arc::clone(out_schema), columns)?)
-    };
-
+    let mut rows = EncodedRows::default();
     for row in 0..batch.num_rows() {
+        let Some(transcript_id) = str_value(transcripts.as_ref(), row) else {
+            continue;
+        };
+        let uid = *uids.get(transcript_id).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "translation transcript_id {transcript_id} missing from transcript uid map"
+            ))
+        })?;
+        let range = ranges.range_of(uid, uids.len());
+        let file = str_value(files.as_ref(), row);
+        let start = starts.is_valid(row).then(|| starts.value(row));
+        rows.labels.push(ranges.labels[range]);
+        rows.ranges.push(range as u32);
+        rows.uids.push(uid);
+        rows.region_starts.push(file.and_then(source_region_start));
+        rows.other_region.push(is_other_region(file, start));
+        rows.cdna_starts
+            .push(cdna.is_valid(row).then(|| cdna.value(row)));
+        rows.files.push(file.map(str::to_string));
+
         let mut preds = CachedPredictions {
             sift: read_compact_predictions(sift_col.as_ref(), row),
             polyphen: read_compact_predictions(poly_col.as_ref(), row),
         };
         preds.sort();
-        append_position_entries(&preds, &mut positions, &mut sift_blobs, &mut poly_blobs)?;
-        let total = i32::try_from(positions.len()).map_err(|_| {
-            DataFusionError::Execution("translation_sift batch exceeds i32 list offsets".into())
-        })?;
-        offsets.push(total);
-        if positions.len() >= MAX_POSITIONS_PER_BATCH {
-            out.push(flush(
-                row + 1,
-                &mut offsets,
-                &mut positions,
-                &mut sift_blobs,
-                &mut poly_blobs,
-                chunk_start,
-            )?);
-            chunk_start = row + 1;
+        append_position_entries(
+            &preds,
+            &mut rows.positions,
+            &mut rows.sift_blobs,
+            &mut rows.poly_blobs,
+        )?;
+        rows.list_ends
+            .push(i32::try_from(rows.positions.len()).map_err(|_| {
+                DataFusionError::Execution("translation_sift batch exceeds i32 list offsets".into())
+            })?);
+        if rows.positions.len() >= MAX_POSITIONS_PER_BATCH {
+            out.push(std::mem::take(&mut rows).into_batch(out_schema)?);
         }
     }
-    if chunk_start < batch.num_rows() {
-        out.push(flush(
-            batch.num_rows(),
-            &mut offsets,
-            &mut positions,
-            &mut sift_blobs,
-            &mut poly_blobs,
-            chunk_start,
-        )?);
+    if !rows.uids.is_empty() {
+        out.push(rows.into_batch(out_schema)?);
     }
     Ok(out)
+}
+
+/// Columns of one [`SiftPositionScanExec`] output batch under construction.
+#[derive(Default)]
+struct EncodedRows {
+    labels: Vec<u64>,
+    ranges: Vec<u32>,
+    uids: Vec<u32>,
+    region_starts: Vec<Option<i64>>,
+    other_region: Vec<bool>,
+    cdna_starts: Vec<Option<i64>>,
+    files: Vec<Option<String>>,
+    list_ends: Vec<i32>,
+    positions: Vec<i32>,
+    sift_blobs: Vec<Vec<u8>>,
+    poly_blobs: Vec<Vec<u8>>,
+}
+
+impl EncodedRows {
+    fn into_batch(self, schema: &SchemaRef) -> Result<RecordBatch> {
+        let values = StructArray::try_new(
+            sift_positions_item_fields(),
+            vec![
+                Arc::new(Int32Array::from(self.positions)) as ArrayRef,
+                Arc::new(BinaryArray::from_iter_values(self.sift_blobs)) as ArrayRef,
+                Arc::new(BinaryArray::from_iter_values(self.poly_blobs)) as ArrayRef,
+            ],
+            None,
+        )?;
+        let item = match sift_positions_field().data_type() {
+            DataType::List(item) => Arc::clone(item),
+            _ => unreachable!("sift_positions is a list"),
+        };
+        let offsets: Vec<i32> = std::iter::once(0).chain(self.list_ends).collect();
+        let list = ListArray::try_new(
+            item,
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(values),
+            None,
+        )?;
+        Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(UInt64Array::from(self.labels)) as ArrayRef,
+                Arc::new(UInt32Array::from(self.ranges)),
+                Arc::new(UInt32Array::from(self.uids)),
+                Arc::new(Int64Array::from(self.region_starts)),
+                Arc::new(BooleanArray::from(self.other_region)),
+                Arc::new(Int64Array::from(self.cdna_starts)),
+                Arc::new(StringArray::from(self.files)),
+                Arc::new(list),
+            ],
+        )?)
+    }
+}
+
+fn shard_fields() -> Vec<Field> {
+    vec![
+        Field::new("key", DataType::UInt64, false),
+        Field::new("sift", DataType::Binary, false),
+        Field::new("poly", DataType::Binary, false),
+    ]
 }
 
 /// Output schema of the `translation_sift` shard: `(key, sift, poly)` with the
@@ -398,11 +559,7 @@ pub fn translation_sift_output_schema(
     cache_source_type: &str,
     cache_version: &str,
 ) -> SchemaRef {
-    let fields = vec![
-        Field::new("key", DataType::UInt64, false),
-        Field::new("sift", DataType::Binary, false),
-        Field::new("poly", DataType::Binary, false),
-    ];
+    let fields = shard_fields();
     let identity = with_cache_identity_metadata(
         &Schema::new(fields.clone()),
         cache_source_type,
@@ -414,82 +571,309 @@ pub fn translation_sift_output_schema(
     Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
-/// Turn deduplicated `(transcript_id, sift_positions)` rows into `(key, sift,
-/// poly)` rows with `key = (transcript_uid << 32) | position`.
+/// One translation row of the shuffled input.
+struct TranslationCopy<'a> {
+    range: u32,
+    uid: u32,
+    region_start: Option<i64>,
+    other_region: bool,
+    cdna_start: Option<i64>,
+    file: Option<&'a str>,
+    batch: usize,
+    row: usize,
+}
+
+/// The kept copy of every transcript, in `(range, transcript_uid)` order.
+///
+/// The choice is that of the upstream dedup SQL (see
+/// `cache_build::translation_dedup_query`): `ORDER BY` source region start
+/// `NULLS LAST`, the transcript's own region, `cdna_coding_start NULLS LAST`,
+/// then the file name, and the first row wins.
+fn first_copies(batches: &[RecordBatch]) -> Result<Vec<TranslationCopy<'_>>> {
+    use arrow::datatypes::{Int64Type, UInt32Type};
+    let mut copies = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        let column = |name: &str| -> Result<&ArrayRef> {
+            Ok(batch.column(batch.schema_ref().index_of(name)?))
+        };
+        let ranges = column("range")?.as_primitive::<UInt32Type>();
+        let uids = column("transcript_uid")?.as_primitive::<UInt32Type>();
+        let region_starts = column("region_start")?.as_primitive::<Int64Type>();
+        let other_region = column("other_region")?.as_boolean();
+        let cdna_starts = column("cdna_coding_start")?.as_primitive::<Int64Type>();
+        let files = column("source_file")?;
+        for row in 0..batch.num_rows() {
+            copies.push(TranslationCopy {
+                range: ranges.value(row),
+                uid: uids.value(row),
+                region_start: region_starts
+                    .is_valid(row)
+                    .then(|| region_starts.value(row)),
+                other_region: other_region.value(row),
+                cdna_start: cdna_starts.is_valid(row).then(|| cdna_starts.value(row)),
+                file: str_value(files.as_ref(), row),
+                batch: batch_idx,
+                row,
+            });
+        }
+    }
+    let nulls_last = |v: Option<i64>| (v.is_none(), v);
+    copies.sort_by(|a, b| {
+        let key = |c: &TranslationCopy<'_>| {
+            (
+                c.range,
+                c.uid,
+                nulls_last(c.region_start),
+                c.other_region,
+                nulls_last(c.cdna_start),
+            )
+        };
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| (a.file.is_none(), a.file).cmp(&(b.file.is_none(), b.file)))
+    });
+    copies.dedup_by_key(|c| c.uid);
+    Ok(copies)
+}
+
+/// Write the transcripts of one partition, one Parquet part per range.
+fn write_ranges(
+    batches: &[RecordBatch],
+    out_schema: &SchemaRef,
+    tx: &mpsc::Sender<Result<RecordBatch>>,
+) -> Result<()> {
+    let copies = first_copies(batches)?;
+    for range in copies.chunk_by(|a, b| a.range == b.range) {
+        let sink = ParquetChunkSink::new(tx.clone(), 0, range[0].range);
+        // Upstream `write_sift_parquet`: no dictionary, page index, `key`
+        // declared as the sort column.
+        let props = point_lookup_writer_properties(out_schema, &["key"]);
+        let mut writer = ArrowWriter::try_new(sink, Arc::clone(out_schema), Some(props))?;
+        let mut rows = 0usize;
+        let mut last_key = None;
+        let mut pending = Vec::new();
+        let mut pending_positions = 0usize;
+        for (i, copy) in range.iter().enumerate() {
+            let lists = position_lists(&batches[copy.batch])?;
+            pending_positions += lists.value_length(copy.row) as usize;
+            pending.push((copy.uid, lists, copy.row));
+            if pending_positions >= MAX_POSITIONS_PER_BATCH || i + 1 == range.len() {
+                let batch = key_rows(&pending, pending_positions, out_schema, &mut last_key)?;
+                writer.write(&batch)?;
+                rows += batch.num_rows();
+                pending.clear();
+                pending_positions = 0;
+            }
+        }
+        // A range without predictions has no part, like a shard without rows.
+        if rows > 0 {
+            writer.into_inner()?.finish(rows)?;
+        }
+    }
+    Ok(())
+}
+
+fn position_lists(batch: &RecordBatch) -> Result<&ListArray> {
+    batch
+        .column(batch.schema_ref().index_of(SIFT_POSITIONS_COLUMN)?)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .ok_or_else(|| DataFusionError::Execution(format!("{SIFT_POSITIONS_COLUMN} is not a list")))
+}
+
+/// `(key, sift, poly)` rows of the given `(transcript_uid, lists, row)`
+/// transcripts, with `key = (transcript_uid << 32) | position`.
 ///
 /// `last_key` carries the previous key across batches: keys must strictly
-/// increase, which holds when rows arrive in `transcript_id` order. Anything
-/// else is an error rather than an unsorted shard the `PageDir` reader would
-/// misread.
-pub fn explode_sift_positions(
-    batch: &RecordBatch,
-    uid_map: &HashMap<String, u32>,
+/// increase. Anything else is an error rather than an unsorted shard the
+/// `PageDir` reader would misread.
+fn key_rows(
+    transcripts: &[(u32, &ListArray, usize)],
+    capacity: usize,
     out_schema: &SchemaRef,
     last_key: &mut Option<u64>,
 ) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let tid_col = batch.column(schema.index_of("transcript_id")?);
-    let list = batch
-        .column(schema.index_of(SIFT_POSITIONS_COLUMN)?)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .ok_or_else(|| {
-            DataFusionError::Execution(format!("{SIFT_POSITIONS_COLUMN} is not a list"))
-        })?;
-    let values = list.values().as_struct();
-    let positions = values
-        .column_by_name("position")
-        .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-        .ok_or_else(|| DataFusionError::Execution("sift_positions.position missing".into()))?;
-
-    let offsets = list.offsets();
-    let mut keys: Vec<u64> = Vec::new();
-    let mut take: Vec<u32> = Vec::new();
-    for row in 0..batch.num_rows() {
-        // Upstream skips a translation without a transcript id.
-        let Some(transcript_id) = str_value(tid_col.as_ref(), row) else {
-            continue;
-        };
-        let uid = *uid_map.get(transcript_id).ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "translation transcript_id {transcript_id} missing from transcript uid map"
-            ))
-        })?;
-        if list.is_null(row) {
-            continue;
-        }
+    let mut keys: Vec<u64> = Vec::with_capacity(capacity);
+    let mut sift = BinaryBuilder::with_capacity(capacity, capacity * 48);
+    let mut poly = BinaryBuilder::with_capacity(capacity, capacity * 80);
+    for &(uid, lists, row) in transcripts {
+        let values = lists.values().as_struct();
+        let positions = values
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int32Type>();
+        let (sift_in, poly_in) = (
+            values.column(1).as_binary::<i32>(),
+            values.column(2).as_binary::<i32>(),
+        );
+        let offsets = lists.value_offsets();
         for entry in offsets[row] as usize..offsets[row + 1] as usize {
             let key = ((uid as u64) << 32) | (positions.value(entry) as u64);
             if let Some(prev) = *last_key
                 && key <= prev
             {
                 return Err(DataFusionError::Execution(format!(
-                    "translation_sift key {key:#x} (transcript {transcript_id}) does not follow \
-                     {prev:#x}; rows must arrive in transcript_id order with one copy per transcript"
+                    "translation_sift key {key:#x} does not follow {prev:#x}; positions of a \
+                     transcript must increase"
                 )));
             }
             *last_key = Some(key);
             keys.push(key);
-            take.push(u32::try_from(entry).map_err(|_| {
-                DataFusionError::Execution("translation_sift batch too large".into())
-            })?);
+            sift.append_value(sift_in.value(entry));
+            poly.append_value(poly_in.value(entry));
         }
     }
-    let take = UInt32Array::from(take);
-    let pick = |name: &str| -> Result<ArrayRef> {
-        let col = values
-            .column_by_name(name)
-            .ok_or_else(|| DataFusionError::Execution(format!("sift_positions.{name} missing")))?;
-        Ok(arrow::compute::take(col.as_ref(), &take, None)?)
-    };
     Ok(RecordBatch::try_new(
         Arc::clone(out_schema),
         vec![
             Arc::new(UInt64Array::from(keys)) as ArrayRef,
-            pick("sift")?,
-            pick("poly")?,
+            Arc::new(sift.finish()),
+            Arc::new(poly.finish()),
         ],
     )?)
+}
+
+/// Check that `key` increases across the row groups of a spliced shard.
+pub fn check_key_order(metadata: &ParquetMetaData) -> Result<()> {
+    let mut last: Option<u64> = None;
+    for (i, row_group) in metadata.row_groups().iter().enumerate() {
+        let bounds = match row_group.column(0).statistics() {
+            Some(Statistics::Int64(s)) => s.min_opt().zip(s.max_opt()),
+            _ => None,
+        };
+        let Some((min, max)) = bounds.map(|(min, max)| (*min as u64, *max as u64)) else {
+            return Err(DataFusionError::Execution(format!(
+                "translation_sift row group {i} has no key statistics"
+            )));
+        };
+        if last.is_some_and(|last| min <= last) {
+            return Err(DataFusionError::Execution(format!(
+                "translation_sift row group {i} starts at key {min:#x}, not after {last:x?}"
+            )));
+        }
+        last = Some(max);
+    }
+    Ok(())
+}
+
+/// Writes the Parquet parts of a partition's key ranges on the workers; output
+/// rows are [`parquet_chunk_schema`] chunks. Its input is a
+/// [`SiftPositionScanExec`], shuffled by range.
+#[derive(Debug, Clone)]
+pub struct SiftShardExec {
+    input: Arc<dyn ExecutionPlan>,
+    shard_schema: SchemaRef,
+    plan_properties: Arc<PlanProperties>,
+}
+
+impl SiftShardExec {
+    pub fn new(input: Arc<dyn ExecutionPlan>, shard_schema: SchemaRef) -> Self {
+        let plan_properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(parquet_chunk_schema()),
+            Partitioning::UnknownPartitioning(
+                input.properties().output_partitioning().partition_count(),
+            ),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Self {
+            input,
+            shard_schema,
+            plan_properties,
+        }
+    }
+
+    /// The shard schema's fields are fixed; only its metadata is sent.
+    pub fn encode_payload(&self) -> Result<Vec<u8>> {
+        let metadata: BTreeMap<_, _> = self.shard_schema.metadata().iter().collect();
+        serde_json::to_vec(&metadata)
+            .map_err(|e| proto_error(format!("Failed to serialize SiftShardExec: {e}")))
+    }
+
+    pub fn decode_payload(
+        buf: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = inputs else {
+            return Err(proto_error("SiftShardExec expects one input"));
+        };
+        let metadata: HashMap<String, String> = serde_json::from_slice(buf)
+            .map_err(|e| proto_error(format!("Failed to deserialize SiftShardExec: {e}")))?;
+        let schema = Schema::new_with_metadata(shard_fields(), metadata);
+        Ok(Arc::new(Self::new(Arc::clone(input), Arc::new(schema))))
+    }
+}
+
+impl DisplayAs for SiftShardExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+        write!(
+            f,
+            "SiftShardExec: one Parquet part per transcript_uid range"
+        )
+    }
+}
+
+impl ExecutionPlan for SiftShardExec {
+    fn name(&self) -> &str {
+        "SiftShardExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.plan_properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        vec![Distribution::KeyPartitioned(vec![Arc::new(Column::new(
+            RANGE_LABEL_COLUMN,
+            0,
+        ))])]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = <[_; 1]>::try_from(children)
+            .map_err(|_| DataFusionError::Internal("SiftShardExec has one child".into()))?;
+        Ok(Arc::new(Self::new(input, Arc::clone(&self.shard_schema))))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let mut input = self.input.execute(partition, context)?;
+        let shard_schema = Arc::clone(&self.shard_schema);
+        let mut builder = RecordBatchReceiverStreamBuilder::new(parquet_chunk_schema(), 4);
+        let tx = builder.tx();
+        let (batches_tx, batches_rx) = tokio::sync::oneshot::channel();
+        builder.spawn(async move {
+            let mut batches = Vec::new();
+            while let Some(batch) = input.next().await {
+                batches.push(batch?);
+            }
+            let _ = batches_tx.send(batches);
+            Ok(())
+        });
+        // Sorting, Parquet encoding and zstd run off the async threads.
+        builder.spawn_blocking(move || match batches_rx.blocking_recv() {
+            Ok(batches) => write_ranges(&batches, &shard_schema, &tx),
+            // The input task failed and reports its own error.
+            Err(_) => Ok(()),
+        });
+        Ok(builder.build())
+    }
 }
 
 /// Leaf plan run on the workers: an [`EnsemblCacheScanExec`] over translation
@@ -498,12 +882,14 @@ pub fn explode_sift_positions(
 #[derive(Debug, Clone)]
 pub struct SiftPositionScanExec {
     scan: EnsemblCacheScanExec,
+    ranges: Arc<TranscriptRanges>,
     schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
 }
 
 impl SiftPositionScanExec {
-    pub fn new(scan: EnsemblCacheScanExec, schema: SchemaRef) -> Self {
+    pub fn new(scan: EnsemblCacheScanExec, ranges: Arc<TranscriptRanges>) -> Self {
+        let schema = sift_position_scan_schema();
         let partitioning = scan.properties().partitioning.clone();
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -513,6 +899,7 @@ impl SiftPositionScanExec {
         ));
         Self {
             scan,
+            ranges,
             schema,
             plan_properties,
         }
@@ -522,19 +909,53 @@ impl SiftPositionScanExec {
         &self.scan.config
     }
 
+    /// `[header length: u32 LE][JSON header][compressed transcript ids]`.
     pub fn encode_payload(&self) -> Result<Vec<u8>> {
-        self.scan.encode_payload()
+        let header = serde_json::to_vec(&SiftScanHeader {
+            scan: self.scan.config.clone(),
+            labels: self.ranges.labels.clone(),
+        })
+        .map_err(|e| proto_error(format!("Failed to serialize SiftPositionScanExec: {e}")))?;
+        let mut out = Vec::with_capacity(4 + header.len() + self.ranges.ids_zstd.len());
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&self.ranges.ids_zstd);
+        Ok(out)
     }
 
     pub fn decode_payload(buf: &[u8]) -> Result<Arc<dyn ExecutionPlan>> {
-        let scan = EnsemblCacheScanExec::decode_payload(buf)?;
-        let scan = scan
-            .downcast_ref::<EnsemblCacheScanExec>()
-            .ok_or_else(|| proto_error("SiftPositionScanExec payload is not a scan"))?
-            .clone();
-        let schema = sift_position_scan_schema(scan.schema().as_ref())?;
-        Ok(Arc::new(Self::new(scan, schema)))
+        let truncated = || proto_error("Truncated SiftPositionScanExec payload");
+        let (len, rest) = buf.split_first_chunk::<4>().ok_or_else(truncated)?;
+        let (header, ids_zstd) = rest
+            .split_at_checked(u32::from_le_bytes(*len) as usize)
+            .ok_or_else(truncated)?;
+        let header: SiftScanHeader = serde_json::from_slice(header)
+            .map_err(|e| proto_error(format!("Failed to deserialize SiftPositionScanExec: {e}")))?;
+        if header.labels.is_empty() {
+            return Err(proto_error("SiftPositionScanExec payload has no ranges"));
+        }
+        let full_schema = build_local_ensembl_provider(&header.scan)?.schema();
+        let schema = match header.scan.projection.as_ref() {
+            Some(projection) => Arc::new(full_schema.project(projection)?),
+            None => full_schema,
+        };
+        let ranges = TranscriptRanges {
+            ids_zstd: ids_zstd.to_vec(),
+            labels: header.labels,
+            uids: OnceLock::new(),
+        };
+        Ok(Arc::new(Self::new(
+            EnsemblCacheScanExec::new(header.scan, schema),
+            Arc::new(ranges),
+        )))
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiftScanHeader {
+    scan: EnsemblScanConfig,
+    labels: Vec<u64>,
 }
 
 impl DisplayAs for SiftPositionScanExec {
@@ -576,11 +997,14 @@ impl ExecutionPlan for SiftPositionScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let input = self.scan.execute(partition, context)?;
+        let input = self
+            .scan
+            .execute_with_batch_rows(partition, context, SIFT_SCAN_BATCH_ROWS)?;
         let schema = Arc::clone(&self.schema);
+        let ranges = Arc::clone(&self.ranges);
         let out_schema = Arc::clone(&schema);
         let stream = input.flat_map(move |batch| {
-            let encoded = batch.and_then(|b| encode_sift_position_batch(&b, &out_schema));
+            let encoded = batch.and_then(|b| encode_sift_position_batch(&b, &ranges, &out_schema));
             let items: Vec<Result<RecordBatch>> = match encoded {
                 Ok(batches) => batches.into_iter().map(Ok).collect(),
                 Err(e) => vec![Err(e)],
@@ -591,86 +1015,65 @@ impl ExecutionPlan for SiftPositionScanExec {
     }
 }
 
-/// `TableProvider` over [`SiftPositionScanExec`] for one chromosome's
-/// translation rows, so the dedup SQL runs distributed over the compact rows.
+/// `TableProvider` whose rows are the Parquet parts of one chromosome's
+/// `translation_sift` shard ([`SiftShardExec`] over [`SiftPositionScanExec`]).
 #[derive(Debug)]
-pub struct SiftPositionTableProvider {
-    scan_config: EnsemblScanConfig,
-    scan_schema: SchemaRef,
-    schema: SchemaRef,
+pub struct SiftShardTableProvider {
+    scan: SiftPositionScanExec,
+    shard_schema: SchemaRef,
 }
 
-impl SiftPositionTableProvider {
-    /// `scan_config` must describe a `translation` scan; its projection is
-    /// replaced by the columns the encoder reads.
-    pub fn try_new(mut scan_config: EnsemblScanConfig) -> Result<Self> {
+impl SiftShardTableProvider {
+    /// `scan_config` must describe a `translation` scan of one chromosome and
+    /// pin its cache version; its projection is replaced by the columns the
+    /// encoder reads. `sorted_ids` are the chromosome's sorted unique
+    /// transcript `stable_id`s.
+    pub fn try_new(
+        mut scan_config: EnsemblScanConfig,
+        sorted_ids: &[String],
+        cache_version: &str,
+    ) -> Result<Self> {
         let translation_schema = build_local_ensembl_provider(&scan_config)?.schema();
         let projection = sift_scan_projection(translation_schema.as_ref())?;
         let scan_schema = Arc::new(translation_schema.project(&projection)?);
         scan_config.projection = Some(projection);
-        let schema = sift_position_scan_schema(translation_schema.as_ref())?;
+        let shard_schema = translation_sift_output_schema(
+            translation_schema.metadata(),
+            &scan_config.cache_source_type,
+            cache_version,
+        );
+        let ranges = TranscriptRanges::try_new(sorted_ids, scan_config.total_partitions)?;
         Ok(Self {
-            scan_config,
-            scan_schema,
-            schema,
+            scan: SiftPositionScanExec::new(
+                EnsemblCacheScanExec::new(scan_config, scan_schema),
+                Arc::new(ranges),
+            ),
+            shard_schema,
         })
     }
 }
 
 #[async_trait]
-impl TableProvider for SiftPositionTableProvider {
+impl TableProvider for SiftShardTableProvider {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+        parquet_chunk_schema()
     }
 
     fn table_type(&self) -> TableType {
         TableType::Base
     }
 
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters
-            .iter()
-            .map(|f| match self.scan_config.chrom_filter.as_deref() {
-                Some(pinned) if chrom_eq_filter_matches(f, pinned) => {
-                    TableProviderFilterPushDown::Exact
-                }
-                _ => TableProviderFilterPushDown::Unsupported,
-            })
-            .collect())
-    }
-
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        _projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let scan =
-            EnsemblCacheScanExec::new(self.scan_config.clone(), Arc::clone(&self.scan_schema));
-        let exec: Arc<dyn ExecutionPlan> =
-            Arc::new(SiftPositionScanExec::new(scan, Arc::clone(&self.schema)));
-        // The encoder needs every scanned column; a narrower projection is
-        // applied on top of the leaf.
-        match projection {
-            Some(proj) if !proj.iter().copied().eq(0..self.schema.fields().len()) => {
-                let exprs = proj
-                    .iter()
-                    .map(|&i| {
-                        let name = self.schema.field(i).name().clone();
-                        (
-                            Arc::new(Column::new(&name, i)) as Arc<dyn PhysicalExpr>,
-                            name,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                Ok(Arc::new(ProjectionExec::try_new(exprs, exec)?))
-            }
-            _ => Ok(exec),
-        }
+        Ok(Arc::new(SiftShardExec::new(
+            Arc::new(self.scan.clone()),
+            Arc::clone(&self.shard_schema),
+        )))
     }
 }
 
@@ -692,7 +1095,7 @@ pub fn sift_position_scale_up_leaf_node_handler(
     cfg.total_partitions = cfg.desired_tasks * cfg.partitions_per_task.max(1);
     let scan = EnsemblCacheScanExec::new(cfg, exec.scan.schema());
     Some(Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(
-        SiftPositionScanExec::new(scan, exec.schema()),
+        SiftPositionScanExec::new(scan, Arc::clone(&exec.ranges)),
     ))))
 }
 
@@ -748,66 +1151,278 @@ mod tests {
         assert_eq!(poly[2].len(), 4);
     }
 
-    #[test]
-    fn explode_keys_rows_and_rejects_out_of_order_transcripts() {
-        let item = DataType::Struct(sift_positions_item_fields());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("transcript_id", DataType::Utf8, true),
-            Field::new(
-                SIFT_POSITIONS_COLUMN,
-                DataType::List(Arc::new(Field::new("item", item, false))),
-                false,
-            ),
-        ]));
-        let values = StructArray::try_new(
-            sift_positions_item_fields(),
-            vec![
-                Arc::new(Int32Array::from(vec![1, 5, 2])) as ArrayRef,
-                Arc::new(BinaryArray::from_iter_values([b"a", b"b", b"c"])) as ArrayRef,
-                Arc::new(BinaryArray::from_iter_values([b"x", b"y", b"z"])) as ArrayRef,
-            ],
-            None,
-        )
-        .unwrap();
-        let list_field = match schema.field(1).data_type() {
-            DataType::List(f) => Arc::clone(f),
-            _ => unreachable!(),
-        };
-        let list = ListArray::try_new(
-            list_field,
-            OffsetBuffer::new(vec![0, 2, 3].into()),
-            Arc::new(values),
-            None,
-        )
-        .unwrap();
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec!["ENST1", "ENST2"])) as ArrayRef,
-                Arc::new(list) as ArrayRef,
-            ],
-        )
-        .unwrap();
-        let out_schema = translation_sift_output_schema(&HashMap::new(), "ensembl", "115");
-        let uids = HashMap::from([("ENST1".to_string(), 0u32), ("ENST2".to_string(), 1)]);
+    /// One row per `(range, uid, start, cdna_coding_start, source_file)`, whose
+    /// position list is the given positions with `tag` as both blobs.
+    type Row<'a> = (u32, u32, i64, Option<i64>, &'a str, &'a [i32], &'a [u8]);
 
-        let mut last = None;
-        let out = explode_sift_positions(&batch, &uids, &out_schema, &mut last).unwrap();
-        let keys = out.column(0).as_primitive::<arrow::datatypes::UInt64Type>();
-        assert_eq!(keys.values().to_vec(), vec![1, 5, (1u64 << 32) | 2]);
-        assert_eq!(out.column(1).as_binary::<i32>().value(2), b"c");
+    fn shuffled_batch(input: &[Row<'_>]) -> RecordBatch {
+        let mut rows = EncodedRows::default();
+        for &(range, uid, start, cdna, file, positions, tag) in input {
+            rows.labels.push(0);
+            rows.ranges.push(range);
+            rows.uids.push(uid);
+            rows.region_starts.push(source_region_start(file));
+            rows.other_region
+                .push(is_other_region(Some(file), Some(start)));
+            rows.cdna_starts.push(cdna);
+            rows.files.push(Some(file.to_string()));
+            for &position in positions {
+                rows.positions.push(position);
+                rows.sift_blobs.push(tag.to_vec());
+                rows.poly_blobs.push(tag.to_vec());
+            }
+            rows.list_ends.push(rows.positions.len() as i32);
+        }
+        rows.into_batch(&sift_position_scan_schema()).unwrap()
+    }
+
+    #[test]
+    fn every_range_label_hashes_to_its_own_partition() {
+        for n in [1, 2, 3, 8, 40] {
+            let labels = range_labels(n).unwrap();
+            assert_eq!(labels.len(), n);
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                RANGE_LABEL_COLUMN,
+                DataType::UInt64,
+                false,
+            )]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(labels))]).unwrap();
+            let mut sizes = vec![0; n];
+            BatchPartitioner::new_hash_partitioner(
+                vec![Arc::new(Column::new(RANGE_LABEL_COLUMN, 0))],
+                n,
+                Time::new(),
+            )
+            .unwrap()
+            .partition(batch, |partition, rows| {
+                sizes[partition] = rows.num_rows();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sizes, vec![1; n]);
+        }
+    }
+
+    #[test]
+    fn ranges_are_contiguous_and_cover_every_transcript() {
+        let ids: Vec<String> = (0..10).map(|i| format!("ENST{i:02}")).collect();
+        let ranges = TranscriptRanges::try_new(&ids, 4).unwrap();
+        let uids = ranges.uids().unwrap();
+        let found: Vec<(u32, usize)> = ids
+            .iter()
+            .map(|id| (uids[id], ranges.range_of(uids[id], uids.len())))
+            .collect();
+        let expected: Vec<(u32, usize)> = [0, 0, 0, 1, 1, 2, 2, 2, 3, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(uid, range)| (uid as u32, range))
+            .collect();
+        assert_eq!(found, expected);
+        // More partitions than transcripts, and no transcripts at all.
+        let few = TranscriptRanges::try_new(&ids[..2], 8).unwrap();
+        assert!((0..2).all(|uid| few.range_of(uid, 2) < 8));
+        let none = TranscriptRanges::try_new(&[], 2).unwrap();
+        assert!(none.uids().unwrap().is_empty());
+    }
+
+    /// The Rust choice of the kept copy against the SQL it stands in for, over
+    /// all combinations of the ordering columns.
+    #[tokio::test]
+    async fn first_copies_match_the_dedup_query() {
+        let files = [
+            "/c/1/1-1000000.gz",
+            "/c/1/1000001-2000000.gz",
+            "/c/1/2000001-3000000.gz",
+            "/c/1/9000001-10000000.gz",
+            "/c/1/unparsed.gz",
+            "/c/1/all.gz",
+        ];
+        let mut copies: Vec<(u32, i64, Option<i64>, &str)> = Vec::new();
+        for uid in 0..400u32 {
+            // Deterministic pseudo-random copies: 1 to 5 per transcript.
+            let mut x = uid as usize * 7919 + 13;
+            for _ in 0..1 + uid % 5 {
+                x = (x * 1_103_515_245 + 12_345) % (1 << 31);
+                let start = [500_000, 1_500_000, 2_500_000][(x >> 8) % 3];
+                let cdna = [None, Some(5), Some(90)][(x >> 12) % 3];
+                copies.push((uid, start, cdna, files[(x >> 16) % files.len()]));
+            }
+        }
+        // The query leaves copies with equal ordering columns in any order; keep
+        // one of them so that the winner is unique.
+        copies.sort_by_key(|&(uid, start, cdna, file)| {
+            (uid, is_other_region(Some(file), Some(start)), cdna, file)
+        });
+        copies.dedup_by_key(|&mut (uid, start, cdna, file)| {
+            (uid, is_other_region(Some(file), Some(start)), cdna, file)
+        });
+
+        let table = RecordBatch::try_from_iter([
+            (
+                "chrom",
+                Arc::new(StringArray::from(vec!["1"; copies.len()])) as ArrayRef,
+            ),
+            (
+                "transcript_id",
+                Arc::new(StringArray::from_iter_values(
+                    copies.iter().map(|c| format!("T{:04}", c.0)),
+                )),
+            ),
+            (
+                "start",
+                Arc::new(Int64Array::from_iter_values(copies.iter().map(|c| c.1))),
+            ),
+            (
+                "cdna_coding_start",
+                Arc::new(Int64Array::from_iter(copies.iter().map(|c| c.2))),
+            ),
+            (
+                "source_file",
+                Arc::new(StringArray::from_iter_values(copies.iter().map(|c| c.3))),
+            ),
+            (
+                "copy",
+                Arc::new(UInt32Array::from_iter_values(0..copies.len() as u32)),
+            ),
+        ])
+        .unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_batch("tl", table).unwrap();
+        let kept = ctx
+            .sql(&crate::cache_build::translation_dedup_query("tl", "1"))
+            .await
+            .unwrap()
+            .select_columns(&["copy"])
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let by_sql: Vec<usize> = kept
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow::datatypes::UInt32Type>()
+                    .values()
+                    .iter()
+                    .map(|&v| v as usize)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        // Two input batches, so a winner may come from either.
+        let rows: Vec<Row<'_>> = copies
+            .iter()
+            .map(|&(uid, start, cdna, file)| (0, uid, start, cdna, file, &[][..], &[][..]))
+            .collect();
+        let split = rows.len() / 3;
+        let batches = [
+            shuffled_batch(&rows[..split]),
+            shuffled_batch(&rows[split..]),
+        ];
+        let by_rust: Vec<usize> = first_copies(&batches)
+            .unwrap()
+            .iter()
+            .map(|c| c.batch * split + c.row)
+            .collect();
+        assert_eq!(by_rust.len(), 400);
+        assert_eq!(by_rust, by_sql);
+    }
+
+    /// Write `batches` as the workers do and splice the parts.
+    async fn write_and_splice(batches: Vec<RecordBatch>, path: &std::path::Path) -> Result<usize> {
+        let schema = translation_sift_output_schema(&HashMap::new(), "ensembl", "115");
+        let mut builder = RecordBatchReceiverStreamBuilder::new(parquet_chunk_schema(), 2);
+        let tx = builder.tx();
+        let write_schema = Arc::clone(&schema);
+        builder.spawn_blocking(move || write_ranges(&batches, &write_schema, &tx));
+        let props = point_lookup_writer_properties(&schema, &["key"]);
+        crate::parquet_chunks::collect_parquet_chunks(builder.build(), path, &props, |m| {
+            check_key_order(m)
+        })
+        .await
+        .map(|(rows, _)| rows)
+    }
+
+    fn read_shard(path: &std::path::Path) -> RecordBatch {
+        let file = std::fs::File::open(path).unwrap();
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let schema = Arc::clone(reader.schema());
+        let batches: Vec<_> = reader.build().unwrap().map(|b| b.unwrap()).collect();
+        arrow::compute::concat_batches(&schema, &batches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ranges_are_spliced_in_key_order_with_one_copy_per_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("chr1.parquet");
+        let own = "/c/1/1000001-2000000.gz";
+        let lower = "/c/1/1-1000000.gz";
+        let rows = write_and_splice(
+            vec![
+                shuffled_batch(&[
+                    (1, 3, 1_500_000, None, own, &[4], b"d"),
+                    (0, 1, 1_500_000, None, own, &[1, 2], b"x"),
+                    (2, 5, 1_500_000, None, own, &[], b""),
+                ]),
+                shuffled_batch(&[
+                    (0, 1, 1_500_000, None, lower, &[1, 7], b"b"),
+                    (0, 0, 1_500_000, None, own, &[9], b"a"),
+                ]),
+            ],
+            &path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, 4);
+        let shard = read_shard(&path);
+        let uid1 = 1u64 << 32;
         assert_eq!(
-            out.schema()
+            shard
+                .column(0)
+                .as_primitive::<arrow::datatypes::UInt64Type>()
+                .values()
+                .to_vec(),
+            vec![9, uid1 | 1, uid1 | 7, (3 << 32) | 4]
+        );
+        let tags: Vec<&[u8]> = shard
+            .column(2)
+            .as_binary::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(tags, [b"a", b"b", b"b", b"d"]);
+        assert_eq!(
+            shard
+                .schema()
                 .metadata()
                 .get(SIFT_BLOB_VERSION_KEY)
                 .map(String::as_str),
             Some("2")
         );
+    }
 
-        // A transcript whose uid sorts before the previous batch's last key.
-        let swapped = HashMap::from([("ENST1".to_string(), 1u32), ("ENST2".to_string(), 0)]);
-        let mut last = None;
-        let err = explode_sift_positions(&batch, &swapped, &out_schema, &mut last).unwrap_err();
+    #[tokio::test]
+    async fn keys_out_of_order_fail_the_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("chr1.parquet");
+        let own = "/c/1/1000001-2000000.gz";
+        // Repeated position within a transcript.
+        let row: Row<'_> = (0, 0, 1_500_000, None, own, &[4, 4], b"a");
+        let err = write_and_splice(vec![shuffled_batch(&[row])], &path)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("does not follow"), "{err}");
+        // A range holding lower keys than the range before it.
+        let rows: [Row<'_>; 2] = [
+            (0, 5, 1_500_000, None, own, &[1], b"a"),
+            (1, 2, 1_500_000, None, own, &[1], b"b"),
+        ];
+        let err = write_and_splice(vec![shuffled_batch(&rows)], &path)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("starts at key"), "{err}");
+        assert!(!path.exists());
     }
 }

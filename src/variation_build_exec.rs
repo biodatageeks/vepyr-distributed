@@ -49,7 +49,6 @@ use datafusion_bio_function_vep::cache::schema::{
 };
 use datafusion_bio_function_vep::parquet_cache::write::{
     VariationParquetShardWriter, encode_variation_batch, variation_output_schema,
-    variation_writer_properties,
 };
 use datafusion_distributed::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedTaskContext,
@@ -57,23 +56,17 @@ use datafusion_distributed::{
 };
 use datafusion_proto::protobuf::proto_error;
 use futures::StreamExt;
-use parquet::column::writer::ColumnCloseResult;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
-use parquet::file::properties::WriterProperties;
-use parquet::file::writer::SerializedFileWriter;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Formatter};
 use std::fs::File;
-use std::io::{BufWriter, Cursor, Read, Write};
-use std::path::Path;
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::cache_scan_exec::parse_cache_source_type;
-use crate::{TempDirGuard, TempFileGuard, unique_temp_suffix};
-
-const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+use crate::parquet_chunks::{PARQUET_CHUNK_BYTES, parquet_chunk_schema};
+use crate::{TempFileGuard, unique_temp_suffix};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,16 +85,6 @@ pub struct VariationBuildConfig {
     pub meta: VariationBuildMeta,
     /// zstd-compressed little-endian delta-encoded sorted `i64` warm positions.
     pub warm_starts_zstd: Vec<u8>,
-}
-
-pub fn variation_chunk_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("part_idx", DataType::UInt32, false),
-        Field::new("tier", DataType::Int8, false),
-        Field::new("seq", DataType::UInt32, false),
-        Field::new("rows", DataType::UInt32, false),
-        Field::new("pq_chunk", DataType::Binary, false),
-    ]))
 }
 
 pub fn compress_warm_starts(warm: &BTreeSet<i64>) -> Result<Vec<u8>> {
@@ -157,7 +140,7 @@ pub struct VepVariationBuildExec {
 
 impl VepVariationBuildExec {
     pub fn new(config: VariationBuildConfig) -> Self {
-        let schema = variation_chunk_schema();
+        let schema = parquet_chunk_schema();
         let local_parts = config.meta.partitions_per_task.max(1);
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -359,7 +342,7 @@ impl ExecutionPlan for VepVariationBuildExec {
                 }
             }
 
-            let chunk_schema = variation_chunk_schema();
+            let chunk_schema = parquet_chunk_schema();
             for (tier_idx, writer_opt, guard) in [
                 (0i8, warm_writer, warm_guard),
                 (1i8, cold_writer, cold_guard),
@@ -374,7 +357,7 @@ impl ExecutionPlan for VepVariationBuildExec {
                 let mut f = File::open(guard.path()).map_err(|e| {
                     DataFusionError::Execution(format!("Open worker Parquet shard failed: {e}"))
                 })?;
-                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                let mut buf = vec![0u8; PARQUET_CHUNK_BYTES];
                 let mut seq = 0u32;
                 loop {
                     let n = f.read(&mut buf).map_err(|e| {
@@ -705,7 +688,7 @@ impl VepVariationBuildTableProvider {
     pub fn new(config: VariationBuildConfig) -> Self {
         Self {
             config,
-            schema: variation_chunk_schema(),
+            schema: parquet_chunk_schema(),
         }
     }
 }
@@ -750,186 +733,4 @@ pub fn variation_build_scale_up_leaf_node_handler(
     Some(Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(
         VepVariationBuildExec::new(cfg),
     ))))
-}
-
-/// Drain the distributed `VepVariationBuildExec` Arrow Flight stream into per-
-/// `(tier, part_idx)` Parquet shard files, then **zero-recompression splice**
-/// every row group in deterministic `(tier, part_idx)` order into the final
-/// `<chrom>.parquet` file using `SerializedRowGroupWriter::append_column`.
-pub async fn collect_variation_chunks_to_parquet(
-    mut stream: SendableRecordBatchStream,
-    shard_path: &Path,
-    out_schema: SchemaRef,
-) -> Result<(usize, u64)> {
-    let spool_guard = TempDirGuard::create("vepyr_var_pqspool")?;
-    let spool_dir = spool_guard.path();
-
-    let mut spool_files: BTreeMap<(i8, u32), (std::path::PathBuf, BufWriter<File>)> =
-        BTreeMap::new();
-    let mut expected_seq: BTreeMap<(i8, u32), u32> = BTreeMap::new();
-    let mut declared_rows: BTreeMap<(i8, u32), usize> = BTreeMap::new();
-    let mut wire_bytes: u64 = 0;
-
-    while let Some(batch_res) = stream.next().await {
-        let batch = batch_res?;
-        let part_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .ok_or_else(|| DataFusionError::Execution("part_idx column missing".into()))?;
-        let tier_col = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int8Array>()
-            .ok_or_else(|| DataFusionError::Execution("tier column missing".into()))?;
-        let seq_col = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .ok_or_else(|| DataFusionError::Execution("seq column missing".into()))?;
-        let rows_col = batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .ok_or_else(|| DataFusionError::Execution("rows column missing".into()))?;
-        let pq_col = batch
-            .column(4)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(|| DataFusionError::Execution("pq_chunk column missing".into()))?;
-
-        for row in 0..batch.num_rows() {
-            let p = part_col.value(row);
-            let t = tier_col.value(row);
-            let seq = seq_col.value(row);
-            let rows_val = rows_col.value(row) as usize;
-            let payload = pq_col.value(row);
-
-            let exp = expected_seq.entry((t, p)).or_insert(0);
-            if seq != *exp {
-                return Err(DataFusionError::Execution(format!(
-                    "Out-of-order or missing variation chunk for tier={t} part={p}: expected seq={}, got seq={seq}",
-                    *exp
-                )));
-            }
-            *exp += 1;
-            if seq == 0 {
-                declared_rows.insert((t, p), rows_val);
-            }
-
-            wire_bytes += payload.len() as u64;
-            let entry = match spool_files.entry((t, p)) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(v) => {
-                    let path = spool_dir.join(format!("t{t}_p{p:05}.parquet"));
-                    let f = File::create(&path).map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to create variation parquet spool file '{}': {e}",
-                            path.display()
-                        ))
-                    })?;
-                    v.insert((path, BufWriter::with_capacity(1024 * 1024, f)))
-                }
-            };
-            entry
-                .1
-                .write_all(payload)
-                .map_err(|e| DataFusionError::Execution(format!("spool write failed: {e}")))?;
-        }
-    }
-
-    let mut ordered_paths: Vec<(i8, u32, std::path::PathBuf)> =
-        Vec::with_capacity(spool_files.len());
-    for ((t, p), (path, mut bw)) in spool_files {
-        bw.flush()
-            .map_err(|e| DataFusionError::Execution(format!("spool flush failed: {e}")))?;
-        drop(bw);
-        ordered_paths.push((t, p, path));
-    }
-    ordered_paths.sort_by_key(|&(t, p, _)| (t, p));
-
-    let out_tmp = TempFileGuard::sibling_of(shard_path);
-
-    if ordered_paths.is_empty() {
-        // Mirror context entities & upstream: do not write a 0-row shard.
-        // Caller updates chrom_manifest.json first, then removes any stale shard.
-        return Ok((0, wire_bytes));
-    }
-
-    // Read schema & Arrow key-value metadata from the first pre-compressed worker shard
-    let first_file = File::open(&ordered_paths[0].2)
-        .map_err(|e| DataFusionError::Execution(format!("open first shard failed: {e}")))?;
-    let first_meta = ParquetMetaDataReader::new()
-        .with_page_index_policy(PageIndexPolicy::Required)
-        .parse_and_finish(&first_file)
-        .map_err(|e| DataFusionError::Execution(format!("parse first shard metadata: {e}")))?;
-    let pq_schema = first_meta.file_metadata().schema_descr().root_schema_ptr();
-    let kv_meta = first_meta.file_metadata().key_value_metadata().cloned();
-    let base_props = variation_writer_properties(&out_schema);
-    let mut props_builder = WriterProperties::builder()
-        .set_sorting_columns(base_props.sorting_columns().map(|s| s.to_vec()));
-    if let Some(kv) = kv_meta {
-        props_builder = props_builder.set_key_value_metadata(Some(kv));
-    }
-    let props = Arc::new(props_builder.build());
-
-    let out_file = File::create(out_tmp.path())
-        .map_err(|e| DataFusionError::Execution(format!("create output shard failed: {e}")))?;
-    let out_buf = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
-    let mut file_writer = SerializedFileWriter::new(out_buf, pq_schema, props)
-        .map_err(|e| DataFusionError::Execution(format!("SerializedFileWriter init: {e}")))?;
-
-    let mut total_rows: usize = 0;
-    for (t, p, path) in ordered_paths {
-        let src_file = File::open(&path)
-            .map_err(|e| DataFusionError::Execution(format!("open shard failed: {e}")))?;
-        let meta = ParquetMetaDataReader::new()
-            .with_page_index_policy(PageIndexPolicy::Required)
-            .parse_and_finish(&src_file)
-            .map_err(|e| DataFusionError::Execution(format!("parse shard metadata: {e}")))?;
-        let col_indexes = meta.column_index();
-        let off_indexes = meta.offset_index();
-
-        let mut shard_rows: usize = 0;
-        for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
-            let rg_ci = col_indexes.and_then(|ci| ci.get(rg_idx));
-            let rg_oi = off_indexes.and_then(|oi| oi.get(rg_idx));
-            let mut rg_out = file_writer
-                .next_row_group()
-                .map_err(|e| DataFusionError::Execution(format!("next_row_group: {e}")))?;
-            for (col_idx, column) in rg.columns().iter().enumerate() {
-                let result = ColumnCloseResult {
-                    bytes_written: column.compressed_size() as u64,
-                    rows_written: rg.num_rows() as u64,
-                    metadata: column.clone(),
-                    bloom_filter: None,
-                    column_index: rg_ci.and_then(|r| r.get(col_idx)).cloned(),
-                    offset_index: rg_oi.and_then(|r| r.get(col_idx)).cloned(),
-                };
-                rg_out
-                    .append_column(&src_file, result)
-                    .map_err(|e| DataFusionError::Execution(format!("append_column: {e}")))?;
-            }
-            rg_out
-                .close()
-                .map_err(|e| DataFusionError::Execution(format!("rg_out close: {e}")))?;
-            shard_rows += rg.num_rows() as usize;
-        }
-        if let Some(&expected) = declared_rows.get(&(t, p))
-            && shard_rows != expected
-        {
-            return Err(DataFusionError::Execution(format!(
-                "Variation shard row count mismatch for tier={t} part={p}: declared {expected}, spliced {shard_rows}"
-            )));
-        }
-        total_rows += shard_rows;
-        let _ = std::fs::remove_file(&path);
-    }
-
-    file_writer
-        .close()
-        .map_err(|e| DataFusionError::Execution(format!("SerializedFileWriter close: {e}")))?;
-    out_tmp.persist(shard_path)?;
-
-    Ok((total_rows, wire_bytes))
 }

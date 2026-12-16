@@ -7,6 +7,7 @@ pub mod cache_build;
 pub mod cache_metadata;
 pub mod cache_scan_exec;
 pub mod codec;
+pub mod parquet_chunks;
 pub mod partitioner;
 pub mod translation_sift;
 pub mod variation_build_exec;
@@ -255,11 +256,11 @@ mod tests {
         EnsemblCacheScanExec, EnsemblScanConfig, chrom_eq_filter_matches,
         ensembl_scan_scale_up_leaf_node_handler,
     };
+    use crate::parquet_chunks::{collect_parquet_chunks, parquet_chunk_schema};
     use crate::partitioner::{BalancedPartitionSpec, RegionRange};
     use crate::variation_build_exec::{
-        VariationBuildConfig, VariationBuildMeta, VepVariationBuildExec,
-        collect_variation_chunks_to_parquet, compress_warm_starts, decompress_warm_starts,
-        variation_build_scale_up_leaf_node_handler, variation_chunk_schema,
+        VariationBuildConfig, VariationBuildMeta, VepVariationBuildExec, compress_warm_starts,
+        decompress_warm_starts, variation_build_scale_up_leaf_node_handler,
     };
     use arrow::array::{
         BinaryArray, BooleanArray, Int8Array, RecordBatch, StringArray, UInt32Array, UInt64Array,
@@ -863,7 +864,7 @@ mod tests {
         let p1_t0 = make_shard("p1_t0.parquet", 0, vec![30]);
         let p0_t1 = make_shard("p0_t1.parquet", 1, vec![15, 25]);
 
-        let chunk_schema = variation_chunk_schema();
+        let chunk_schema = parquet_chunk_schema();
         // Deliver out of order across (tier, part_idx) and split p0_t0 across two seq chunks
         let split_at = p0_t0.len() / 2;
         let batch = RecordBatch::try_new(
@@ -888,9 +889,16 @@ mod tests {
             Arc::clone(&chunk_schema),
             futures::stream::iter(vec![Ok(batch)]),
         ));
-        let (rows, _) = collect_variation_chunks_to_parquet(stream, &out_path, Arc::clone(&schema))
-            .await
-            .unwrap();
+        let (rows, _) = collect_parquet_chunks(
+            stream,
+            &out_path,
+            &datafusion_bio_function_vep::parquet_cache::write::variation_writer_properties(
+                &schema,
+            ),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
         assert_eq!(rows, 5);
 
         // Verify PageIndex present and exact (tier, start) order: (0,10), (0,20), (0,30), (1,15), (1,25)
@@ -933,16 +941,19 @@ mod tests {
             Arc::clone(&chunk_schema),
             futures::stream::iter(vec![Ok(bad)]),
         ));
-        let err = collect_variation_chunks_to_parquet(
+        let err = collect_parquet_chunks(
             bad_stream,
             &dir.path().join("bad.parquet"),
-            Arc::clone(&schema),
+            &datafusion_bio_function_vep::parquet_cache::write::variation_writer_properties(
+                &schema,
+            ),
+            |_| Ok(()),
         )
         .await
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("Out-of-order or missing variation chunk")
+                .contains("Out-of-order or missing Parquet chunk")
         );
     }
 
