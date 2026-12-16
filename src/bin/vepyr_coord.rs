@@ -24,7 +24,7 @@ use vepyr_distributed::annotate_exec::{
     input_sample_names, stream_vcf_chunks_to_writer,
 };
 use vepyr_distributed::bgzf::{BGZF_EOF, BGZF_LEVEL, BgzfEncoder};
-use vepyr_distributed::cache_build::build_distributed_cache_chrom;
+use vepyr_distributed::cache_build::build_distributed_cache;
 use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
 use vepyr_distributed::{TempFileGuard, build_coordinator_context, ensure_plan_uses_workers};
 
@@ -202,7 +202,8 @@ enum Command {
         /// Output Parquet cache root on coordinator.
         #[arg(long)]
         out: String,
-        /// Entity: variation | transcript | exon | regulatory | motif | translation.
+        /// Entity: variation | transcript | exon | regulatory | motif |
+        /// translation_core | translation_sift | translation (both translation datasets).
         #[arg(long)]
         entity: String,
         /// Cache source type: merged | ensembl | refseq.
@@ -217,7 +218,8 @@ enum Command {
         /// Optional expected Ensembl cache release version to validate against info.txt/root name.
         #[arg(long)]
         cache_version: Option<String>,
-        /// Overwrite existing output Parquet shard if present.
+        /// Overwrite existing output Parquet shard if present. Without it, `--entity
+        /// translation` keeps a finished dataset and builds the missing one.
         #[arg(long)]
         overwrite: bool,
         /// Print the DataFusion Distributed physical plan.
@@ -427,7 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             overwrite,
             show_plan,
         } => {
-            let res = build_distributed_cache_chrom(
+            let results = build_distributed_cache(
                 &workers,
                 &raw_cache,
                 &out,
@@ -440,20 +442,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 show_plan,
             )
             .await?;
-            let report = json!({
-                "mode": "datafusion_distributed_cache_build",
-                "workers": workers.len(),
-                "partitions_per_task": partitions_per_task,
-                "entity": res.entity,
-                "chrom": res.chrom,
-                "cache_version": res.cache_version,
-                "rows": res.rows,
-                "file_bytes": res.file_bytes,
-                "warm_pass_s": res.warm_pass_s,
-                "write_pass_s": res.write_pass_s,
-                "total_s": res.total_s,
-                "output_path": res.output_path,
-            });
+            let reports: Vec<_> = results
+                .iter()
+                .map(|res| {
+                    json!({
+                        "mode": "datafusion_distributed_cache_build",
+                        "workers": workers.len(),
+                        "partitions_per_task": partitions_per_task,
+                        "entity": res.entity,
+                        "chrom": res.chrom,
+                        "cache_version": res.cache_version,
+                        "rows": res.rows,
+                        "file_bytes": res.file_bytes,
+                        "warm_pass_s": res.warm_pass_s,
+                        "write_pass_s": res.write_pass_s,
+                        "total_s": res.total_s,
+                        "output_path": res.output_path,
+                        // The shard existed already and was kept (resumed build).
+                        "skipped": res.skipped,
+                    })
+                })
+                .collect();
+            // One object for a single dataset; an array when the entity names
+            // several (`translation`).
+            let report = match <[_; 1]>::try_from(reports) {
+                Ok([one]) => one,
+                Err(many) => serde_json::Value::Array(many),
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }

@@ -4,9 +4,11 @@
 pub mod annotate_exec;
 pub mod bgzf;
 pub mod cache_build;
+pub mod cache_metadata;
 pub mod cache_scan_exec;
 pub mod codec;
 pub mod partitioner;
+pub mod translation_sift;
 pub mod variation_build_exec;
 
 use async_trait::async_trait;
@@ -123,6 +125,9 @@ use crate::cache_scan_exec::{
     ensembl_scan_desired_task_count_handler, ensembl_scan_scale_up_leaf_node_handler,
 };
 use crate::codec::VepDistributedCodec;
+use crate::translation_sift::{
+    sift_position_desired_task_count_handler, sift_position_scale_up_leaf_node_handler,
+};
 use crate::variation_build_exec::{
     variation_build_desired_task_count_handler, variation_build_scale_up_leaf_node_handler,
 };
@@ -190,9 +195,11 @@ pub fn build_coordinator_context(
         .with_distributed_desired_task_count_handler(vep_annotate_desired_task_count_handler)
         .with_distributed_desired_task_count_handler(ensembl_scan_desired_task_count_handler)
         .with_distributed_desired_task_count_handler(variation_build_desired_task_count_handler)
+        .with_distributed_desired_task_count_handler(sift_position_desired_task_count_handler)
         .with_distributed_scale_up_leaf_node_handler(vep_annotate_scale_up_leaf_node_handler)
         .with_distributed_scale_up_leaf_node_handler(ensembl_scan_scale_up_leaf_node_handler)
         .with_distributed_scale_up_leaf_node_handler(variation_build_scale_up_leaf_node_handler)
+        .with_distributed_scale_up_leaf_node_handler(sift_position_scale_up_leaf_node_handler)
         .build();
     Ok(SessionContext::from(state))
 }

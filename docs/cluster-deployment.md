@@ -87,7 +87,7 @@ W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http:/
   --partitions-per-task 2
 ```
 
-### Cache Construction (`transcript` & `variation`)
+### Cache Construction (`transcript`, `variation` & `translation`)
 
 ```bash
 # Context entity (distributed NetworkShuffleExec deduplication)
@@ -109,7 +109,20 @@ W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http:/
   --source-type merged \
   --chrom 1 \
   --partitions-per-task 2
+
+# Translation entities: translation_core and translation_sift (one JSON report each).
+# Repeat the command after an interrupted run: a finished dataset is kept.
+/data/bin/vepyr_coord build-cache \
+  --workers "$W4" \
+  --raw-cache /data/raw_cache/homo_sapiens_merged/116_GRCh38 \
+  --out /data/scratch/cache_out \
+  --entity translation \
+  --source-type merged \
+  --chrom 1 \
+  --partitions-per-task 2
 ```
+
+Every `build-cache` run also writes `reference_policy.json` and `chr_synonyms.txt` into `--out`, copied from the raw cache's `info.txt` BAM setting and `chr_synonyms.txt` as single-node vepyr writes them; vepyr refuses a merged or RefSeq cache without the policy. A run into an `--out` converted from a different raw cache stops before writing any shard.
 
 ## 4. End-to-End Parity Verification
 
