@@ -2221,3 +2221,188 @@ async fn cli_sigint_cleans_up_spool_and_temp_files() {
     h1.abort();
     h2.abort();
 }
+
+/// Issue #1 E2E: when 16 contiguous intra-chromosome partitions are executed on
+/// 2 workers (`partitions_per_task = 2`, 4 execution slots), the scale-up
+/// handler keeps each slot contiguous and the workers coalesce adjacent specs
+/// into 1 `annotate_vep()` query per slot (4 distinct coalesced partition IDs
+/// instead of 16) while producing bit-exact output matching single-node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_contiguous_merge_coalesces_adjacent_partitions_bit_exact() {
+    use datafusion::arrow::array::UInt32Array;
+    use futures::StreamExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = fixture_vep115_dir();
+    let cache_dir = tmp.path().join("parquet_cache");
+    let multi_vcf = fixture.join("multi_block_chr22.vcf.gz");
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    for entity in ["transcript", "exon", "regulatory", "variation"] {
+        build_distributed_cache_chrom(
+            &workers,
+            fixture.to_str().unwrap(),
+            cache_dir.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            2,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    let options_json = serde_json::to_string(&json!({
+        "cache_format": "parquet",
+        "check_existing": true,
+        "preserve_record_layout": true,
+        "hgvs": false,
+        "everything": false
+    }))
+    .unwrap();
+
+    // 1. Single-node upstream reference output.
+    let single_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    register_vep_functions(&single_ctx);
+    let multi_provider = VcfTableProvider::new(
+        multi_vcf.to_str().unwrap().to_string(),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap()
+    .with_record_layout()
+    .unwrap();
+    single_ctx
+        .register_table("vcf_multi", Arc::new(multi_provider))
+        .unwrap();
+    let escaped_cache = cache_dir.to_str().unwrap().replace('\'', "''");
+    let escaped_opts = options_json.replace('\'', "''");
+    let single_batches = single_ctx
+        .sql(&format!(
+            "SELECT chrom, start, \"end\", id, ref, alt, qual, filter, \
+             \"_vcf_raw_info\", \"_vcf_info_keys\", \"_vcf_format_keys\", \"CSQ\" \
+             FROM annotate_vep('vcf_multi', '{escaped_cache}', 'parquet', '{escaped_opts}')"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut ref_bytes = Vec::new();
+    let mut ref_rows = 0u64;
+    for b in &single_batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
+        ref_rows += b.num_rows() as u64;
+        let lines =
+            batch_to_vcf_lines_for_file_format(b, &["CSQ".to_string()], &[], &[], false, "VCFv4.2")
+                .unwrap();
+        for l in lines {
+            ref_bytes.extend_from_slice(l.line.as_bytes());
+            ref_bytes.push(b'\n');
+        }
+    }
+    assert_eq!(ref_rows, 4000);
+    let ref_sha = hex::encode(Sha256::digest(&ref_bytes));
+
+    // 2. Build 16 touching intra-chromosome partitions across the fixture's
+    //    coordinate span and run on 2 workers x 2 slots (4 execution slots).
+    let num_specs = 16u32;
+    let span_start = 15_000_000i64;
+    let step = 62_500i64;
+    let specs: Vec<BalancedPartitionSpec> = (0..num_specs)
+        .map(|i| {
+            let start = span_start + (i as i64) * step;
+            let end = start + step - 1;
+            BalancedPartitionSpec {
+                partition_idx: i,
+                regions: vec![RegionRange {
+                    chrom: "chr22".to_string(),
+                    start: if i == 0 { None } else { Some(start) },
+                    end: if i + 1 == num_specs { None } else { Some(end) },
+                }],
+                estimated_bytes: 1_000,
+            }
+        })
+        .collect();
+
+    let ann_cfg = VepAnnotateConfig {
+        vcf_path: multi_vcf.to_str().unwrap().to_string(),
+        cache_dir: cache_dir.to_str().unwrap().to_string(),
+        fasta_path: None,
+        options_json,
+        local_workers: 1,
+        desired_tasks: 2,
+        partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
+    };
+    let ctx = build_coordinator_context(&workers, 2).unwrap();
+    ctx.register_table(
+        "vep_coalesce",
+        Arc::new(VepAnnotateTableProvider::new(ann_cfg, specs)),
+    )
+    .unwrap();
+    let plan = ctx
+        .sql("SELECT * FROM vep_coalesce")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let mut raw_stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx()).unwrap();
+    let schema = raw_stream.schema();
+
+    let mut observed_batches = Vec::new();
+    let mut distinct_pids = std::collections::BTreeSet::new();
+    while let Some(batch_res) = raw_stream.next().await {
+        let batch = batch_res.unwrap();
+        let pids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            distinct_pids.insert(pids.value(row));
+        }
+        observed_batches.push(batch);
+    }
+
+    // 16 contiguous specs across 4 slots (2 workers x 2 ppt) must coalesce to
+    // at most 4 executed queries (one per slot), not 16 separate setups.
+    assert!(
+        distinct_pids.len() <= 4 && !distinct_pids.is_empty(),
+        "expected <= 4 coalesced partition IDs across 4 slots, got {}: {distinct_pids:?}",
+        distinct_pids.len()
+    );
+
+    let replay_stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(observed_batches.into_iter().map(Ok)),
+        ),
+    );
+    let mut dist_bytes = Vec::new();
+    let stats = stream_vcf_chunks_to_writer(replay_stream, &mut dist_bytes, false)
+        .await
+        .unwrap();
+    assert_eq!(stats.total_rows, ref_rows);
+    assert_eq!(
+        stats.body_sha256.as_deref(),
+        Some(ref_sha.as_str()),
+        "coalesced 16-spec / 4-slot annotation must match single-node SHA-256 bit-for-bit"
+    );
+    assert_eq!(dist_bytes, ref_bytes);
+
+    h1.abort();
+    h2.abort();
+}
