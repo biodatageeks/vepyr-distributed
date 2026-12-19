@@ -422,6 +422,11 @@ async fn scan_variation_worker_partition(
         })?;
 
     let full_schema = provider.schema();
+    crate::cache_scan_exec::ensure_chrom_dir_exists(
+        &cfg.meta.raw_cache_root,
+        &cfg.meta.chrom,
+        &full_schema,
+    )?;
     let forbidden: HashSet<&str> = VARIATION_FORBIDDEN_COLUMNS.iter().copied().collect();
     let mut proj_indices: Vec<usize> = Vec::new();
     for &name in VARIATION_REQUIRED_COLUMNS {

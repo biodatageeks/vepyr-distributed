@@ -26,10 +26,23 @@ use vepyr_distributed::annotate_exec::{
 use vepyr_distributed::bgzf::{BGZF_EOF, BGZF_LEVEL, BgzfEncoder};
 use vepyr_distributed::cache_build::build_distributed_cache;
 use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
-use vepyr_distributed::{TempFileGuard, build_coordinator_context, ensure_plan_uses_workers};
+use vepyr_distributed::{
+    TempFileGuard, build_coordinator_context, ensure_plan_uses_workers,
+    ensure_single_worker_allowed,
+};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|e| format!("invalid integer '{raw}': {e}"))?;
+    if val == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(val)
+}
 
 /// Single source of truth for annotation options shared between worker
 /// `options_json` and coordinator `AnnotateVcfConfig` (so CSQ header fields
@@ -37,7 +50,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Output file format, chosen from the `--out` extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
-    /// Uncompressed `.vcf` (any other extension).
+    /// Uncompressed `.vcf`.
     Plain,
     /// `.zst`: workers' zstd frames concatenated as-is.
     Zstd,
@@ -47,13 +60,17 @@ enum OutputFormat {
 }
 
 impl OutputFormat {
-    fn from_path(path: &str) -> Self {
+    fn from_path(path: &str) -> Result<Self, String> {
         if path.ends_with(".zst") {
-            Self::Zstd
+            Ok(Self::Zstd)
         } else if path.ends_with(".gz") || path.ends_with(".bgz") {
-            Self::Bgzf
+            Ok(Self::Bgzf)
+        } else if path.ends_with(".vcf") {
+            Ok(Self::Plain)
         } else {
-            Self::Plain
+            Err(format!(
+                "Unsupported output extension for '{path}'; expected .vcf, .vcf.zst, .vcf.gz, or .vcf.bgz"
+            ))
         }
     }
 
@@ -174,12 +191,12 @@ enum Command {
         /// Total byte-balanced genomic partitions across the cluster (default: 2 * num_workers * partitions_per_task).
         #[arg(long)]
         partitions: Option<usize>,
-        /// Local `workers` per remote worker node.
-        #[arg(long, default_value_t = 2)]
+        /// Local `workers` per remote worker node (must be >= 1).
+        #[arg(long, default_value_t = 2, value_parser = parse_positive_usize)]
         local_workers: usize,
         /// Local concurrent partition streams per remote worker task
-        /// (must be at least 2 when several workers are given).
-        #[arg(long, default_value_t = 2)]
+        /// (must be >= 1, and at least 2 when several workers are given).
+        #[arg(long, default_value_t = 2, value_parser = parse_positive_usize)]
         partitions_per_task: usize,
         /// Optional comma-separated chromosome filter (e.g. chr1 or chr22).
         #[arg(long, value_delimiter = ',')]
@@ -187,6 +204,11 @@ enum Command {
         /// Overwrite existing output file if present.
         #[arg(long)]
         overwrite: bool,
+        /// Allow single-worker (`M = 1`) execution with a non-loopback worker URL,
+        /// acknowledging that `datafusion-distributed` runs 1-task plans in-process
+        /// on the coordinator instead of on the remote worker.
+        #[arg(long)]
+        allow_local_exec: bool,
         /// Print the DataFusion Distributed physical plan.
         #[arg(long)]
         show_plan: bool,
@@ -212,8 +234,9 @@ enum Command {
         /// Chromosome to build (e.g. 1 or 22).
         #[arg(long)]
         chrom: String,
-        /// Local scan partitions per worker task.
-        #[arg(long, default_value_t = 2)]
+        /// Local scan partitions per worker task (must be >= 1; automatically raised
+        /// to 2 with a warning when several workers are given).
+        #[arg(long, default_value_t = 2, value_parser = parse_positive_usize)]
         partitions_per_task: usize,
         /// Optional expected Ensembl cache release version to validate against info.txt/root name.
         #[arg(long)]
@@ -222,6 +245,11 @@ enum Command {
         /// translation` keeps a finished dataset and builds the missing one.
         #[arg(long)]
         overwrite: bool,
+        /// Allow single-worker (`M = 1`) execution with a non-loopback worker URL,
+        /// acknowledging that `datafusion-distributed` runs 1-task plans in-process
+        /// on the coordinator (requiring worker-equivalent RAM and local raw cache).
+        #[arg(long)]
+        allow_local_exec: bool,
         /// Print the DataFusion Distributed physical plan.
         #[arg(long)]
         show_plan: bool,
@@ -229,10 +257,42 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
 
+    enum Outcome {
+        Completed(Result<(), Box<dyn std::error::Error>>),
+        Interrupted,
+    }
+
+    // Run inside a nested scope so `run(cli)` is dropped (running `TempDirGuard`
+    // and `TempFileGuard` cleanup) before `main` exits on SIGINT.
+    let outcome = {
+        tokio::select! {
+            res = run(cli) => Outcome::Completed(res),
+            sig = tokio::signal::ctrl_c() => {
+                if let Err(e) = sig {
+                    log::error!("Failed to listen for SIGINT: {e}");
+                } else {
+                    log::warn!("Interrupted by SIGINT; cleaning up temporary files");
+                }
+                Outcome::Interrupted
+            }
+        }
+    };
+
+    match outcome {
+        Outcome::Completed(Ok(())) => std::process::ExitCode::SUCCESS,
+        Outcome::Completed(Err(err)) => {
+            eprintln!("Error: {err:?}");
+            std::process::ExitCode::FAILURE
+        }
+        Outcome::Interrupted => std::process::ExitCode::from(130),
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.cmd {
         Command::Annotate {
             workers,
@@ -245,11 +305,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             partitions_per_task,
             chrom,
             overwrite,
+            allow_local_exec,
             show_plan,
         } => {
             use vepyr_distributed::partitioner::{MAX_PARTITIONS, default_partition_count};
 
-            let output = OutputFormat::from_path(&out);
+            ensure_single_worker_allowed(&workers, allow_local_exec)?;
+            let output = OutputFormat::from_path(&out)?;
             let out_path = Path::new(&out);
             if out_path.exists() && !overwrite {
                 return Err(format!(
@@ -427,8 +489,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             partitions_per_task,
             cache_version,
             overwrite,
+            allow_local_exec,
             show_plan,
         } => {
+            ensure_single_worker_allowed(&workers, allow_local_exec)?;
             let results = build_distributed_cache(
                 &workers,
                 &raw_cache,
@@ -474,4 +538,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_format_recognizes_supported_extensions_and_rejects_others() {
+        assert_eq!(
+            OutputFormat::from_path("out.vcf").unwrap(),
+            OutputFormat::Plain
+        );
+        assert_eq!(
+            OutputFormat::from_path("out.vcf.zst").unwrap(),
+            OutputFormat::Zstd
+        );
+        assert_eq!(
+            OutputFormat::from_path("out.vcf.gz").unwrap(),
+            OutputFormat::Bgzf
+        );
+        assert_eq!(
+            OutputFormat::from_path("out.vcf.bgz").unwrap(),
+            OutputFormat::Bgzf
+        );
+        for bad in ["out.bcf", "out.vcf.bz2", "out.parquet", "out"] {
+            let err = OutputFormat::from_path(bad).unwrap_err();
+            assert!(err.contains("Unsupported output extension"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_positive_usize_rejects_zero() {
+        assert!(parse_positive_usize("0").is_err());
+        assert_eq!(parse_positive_usize("1").unwrap(), 1);
+        assert_eq!(parse_positive_usize("4").unwrap(), 4);
+    }
 }

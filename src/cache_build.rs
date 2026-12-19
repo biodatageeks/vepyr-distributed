@@ -328,6 +328,11 @@ pub async fn build_distributed_cache_chrom(
     let source_chrom = chrom.strip_prefix("chr").unwrap_or(chrom).to_string();
     let manifest_chrom = canonical_chrom_label(chrom);
     let desired_tasks = worker_urls.len().max(1);
+    if partitions_per_task == 0 {
+        return Err(DataFusionError::Configuration(
+            "--partitions-per-task must be at least 1 (got 0)".to_string(),
+        ));
+    }
     // With one partition per task the plan's leaf has a single output
     // partition, so DataFusion needs no `CoalescePartitionsExec` above it and
     // the distributed planner inserts no network boundary: the whole plan
@@ -340,7 +345,7 @@ pub async fn build_distributed_cache_chrom(
         );
         2
     } else {
-        partitions_per_task.max(1)
+        partitions_per_task
     };
     let total_partitions = desired_tasks * partitions_per_task;
 
@@ -381,14 +386,14 @@ pub async fn build_distributed_cache_chrom(
 
     // Root metadata first, like the single-node build: a destination converted
     // from another native cache is refused before any shard is touched.
+    // When `--overwrite` is set, skip reconciling the target shard itself so a
+    // corrupt or truncated shard can be rebuilt in place.
     preserve_root_metadata(
         provider_schema.as_ref(),
         std::path::Path::new(raw_cache_root),
         std::path::Path::new(output_dir),
+        overwrite.then_some(shard_path.as_path()),
     )?;
-    std::fs::create_dir_all(&entity_dir).map_err(|e| {
-        DataFusionError::Execution(format!("Failed to create '{}': {e}", entity_dir.display()))
-    })?;
 
     let table_name = "ensembl_src";
     if target != CacheEntity::TranslationSift {
@@ -416,15 +421,17 @@ pub async fn build_distributed_cache_chrom(
                     OR \"gnomADe\" IS NOT NULL"
             );
             let warm_df = ctx.sql(&warm_sql).await?;
+            let warm_plan = warm_df.create_physical_plan().await?;
+            ensure_plan_uses_workers(&warm_plan, worker_urls.len())?;
             if show_plan {
-                let p = warm_df.clone().create_physical_plan().await?;
                 println!(
                     "=== Distributed Warm-Tier SQL Plan ({entity} {chrom}) ===\n{}",
-                    display_plan_ascii(p.as_ref(), false)
+                    display_plan_ascii(warm_plan.as_ref(), false)
                 );
             }
             let mut warm_starts: BTreeSet<i64> = BTreeSet::new();
-            let mut warm_stream = warm_df.execute_stream().await?;
+            let mut warm_stream =
+                datafusion::physical_plan::execute_stream(warm_plan, ctx.task_ctx())?;
             while let Some(b) = warm_stream.next().await {
                 let batch = b?;
                 let start_arr = cast(batch.column(0).as_ref(), &DataType::Int64).map_err(|e| {
@@ -530,6 +537,7 @@ pub async fn build_distributed_cache_chrom(
                 .sql("SELECT part_idx, tier, seq, rows, pq_chunk FROM var_build")
                 .await?;
             let plan = df.create_physical_plan().await?;
+            ensure_plan_uses_workers(&plan, worker_urls.len())?;
             if show_plan {
                 println!(
                     "=== Distributed Variation Build Plan ({entity} {chrom}) ===\n{}",
@@ -665,6 +673,7 @@ pub async fn build_distributed_cache_chrom(
                 frame.select_columns(&keep_refs)?
             };
             let plan = frame.create_physical_plan().await?;
+            ensure_plan_uses_workers(&plan, worker_urls.len())?;
             if show_plan {
                 println!(
                     "=== Distributed Cache Export Plan ({entity} {chrom}) ===\n{}",
@@ -739,10 +748,20 @@ pub async fn build_distributed_cache_chrom(
                     let out_batch = RecordBatch::try_new(Arc::clone(&out_schema), cols)?;
                     let w = match writer.as_mut() {
                         Some(w) => w,
-                        None => writer.insert(ContextParquetShardWriter::create(
-                            tmp_guard.path(),
-                            Arc::clone(&out_schema),
-                        )?),
+                        None => {
+                            if let Some(parent) = tmp_guard.path().parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    DataFusionError::Execution(format!(
+                                        "Failed to create '{}': {e}",
+                                        parent.display()
+                                    ))
+                                })?;
+                            }
+                            writer.insert(ContextParquetShardWriter::create(
+                                tmp_guard.path(),
+                                Arc::clone(&out_schema),
+                            )?)
+                        }
                     };
                     w.write(&out_batch)?;
                     rows_written += out_batch.num_rows();
@@ -823,10 +842,20 @@ async fn write_context_stream(
         let out_batch = RecordBatch::try_new(Arc::clone(&out_schema), batch.columns().to_vec())?;
         let w = match writer.as_mut() {
             Some(w) => w,
-            None => writer.insert(ContextParquetShardWriter::create(
-                tmp_guard.path(),
-                Arc::clone(&out_schema),
-            )?),
+            None => {
+                if let Some(parent) = tmp_guard.path().parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to create '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                writer.insert(ContextParquetShardWriter::create(
+                    tmp_guard.path(),
+                    Arc::clone(&out_schema),
+                )?)
+            }
         };
         w.write(&out_batch)?;
         rows_written += out_batch.num_rows();
@@ -946,6 +975,12 @@ fn update_manifest_atomic(
     chrom: &str,
     entry_opt: Option<ChromDatasetEntry>,
 ) -> Result<()> {
+    if entry_opt.is_none() && !entity_dir.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(entity_dir).map_err(|e| {
+        DataFusionError::Execution(format!("Failed to create '{}': {e}", entity_dir.display()))
+    })?;
     let lock_path = entity_dir.join(".chrom_manifest.lock");
     let lock_file = std::fs::OpenOptions::new()
         .create(true)

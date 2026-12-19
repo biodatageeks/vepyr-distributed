@@ -177,6 +177,9 @@ impl EnsemblCacheScanExec {
         let stream = futures::stream::once(async move {
             let result: Result<SendableRecordBatchStream> = async {
                 let provider = build_local_ensembl_provider(&cfg)?;
+                if let Some(ch) = cfg.chrom_filter.as_deref() {
+                    ensure_chrom_dir_exists(&cfg.raw_cache_root, ch, &provider.schema())?;
+                }
                 let local_session_cfg =
                     SessionConfig::new().with_target_partitions(cfg.total_partitions.max(1)).with_batch_size(batch_rows);
                 let local_ctx = SessionContext::new_with_config(local_session_cfg);
@@ -368,6 +371,32 @@ impl TableProvider for DistributedEnsemblTableProvider {
         };
         Ok(Arc::new(EnsemblCacheScanExec::new(cfg, proj_schema)))
     }
+}
+
+/// Verify on the executing worker that the requested contig directory exists
+/// inside `raw_cache_root` (matching single-node `vepyr.build_cache`, which
+/// rejects unknown contigs instead of silently writing 0 rows). Checking on
+/// workers rather than the coordinator keeps thin-coordinator deployments
+/// working when the coordinator holds only `info.txt` plus a schema sample.
+pub(crate) fn ensure_chrom_dir_exists(
+    raw_cache_root: &str,
+    chrom: &str,
+    schema: &SchemaRef,
+) -> Result<()> {
+    let source_chrom = chrom.strip_prefix("chr").unwrap_or(chrom);
+    let chrom_dir = std::path::Path::new(raw_cache_root).join(source_chrom);
+    if chrom_dir.is_dir() {
+        return Ok(());
+    }
+    let available = schema
+        .metadata()
+        .get("bio.vep.chromosomes")
+        .cloned()
+        .unwrap_or_else(|| "[]".to_string());
+    Err(DataFusionError::Plan(format!(
+        "Requested contig '{chrom}' (directory '{source_chrom}') not present in raw cache \
+         '{raw_cache_root}'; available contigs: {available}"
+    )))
 }
 
 /// Fails a build partition whose plan runs as a different number of tasks

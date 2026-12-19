@@ -5,7 +5,7 @@
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::TableProvider;
 use datafusion_bio_format_core::genomic_filter::GenomicRegion;
-use datafusion_bio_format_core::index_utils::discover_vcf_index;
+use datafusion_bio_format_core::index_utils::{IndexFormat, discover_vcf_index};
 use datafusion_bio_format_core::metadata::{VCF_CONTIGS_INDEXED_KEY, VCF_CONTIGS_KEY};
 use datafusion_bio_format_core::partition_balancer::{PartitionAssignment, balance_partitions};
 use datafusion_bio_format_vcf::storage::estimate_sizes_from_tbi;
@@ -62,11 +62,17 @@ pub fn plan_balanced_vcf_partitions(
     )?;
     let schema = provider.schema();
 
-    let (index_path, _fmt) = discover_vcf_index(vcf_path).ok_or_else(|| {
+    let (index_path, fmt) = discover_vcf_index(vcf_path).ok_or_else(|| {
         DataFusionError::Plan(format!(
-            "Distributed intra-chromosome partitioning requires a tabix/CSI index (.tbi/.csi) for '{vcf_path}'"
+            "Distributed intra-chromosome partitioning requires a tabix index (.tbi) for '{vcf_path}'"
         ))
     })?;
+    if fmt != IndexFormat::TBI {
+        return Err(DataFusionError::Plan(format!(
+            "Unsupported VCF index '{index_path}' ({fmt:?}); distributed annotation requires a \
+             tabix (.tbi) index — create one with `tabix -p vcf {vcf_path}`"
+        )));
+    }
 
     let mut contig_names: Vec<String> = Vec::new();
     let mut contig_lengths: Vec<u64> = Vec::new();

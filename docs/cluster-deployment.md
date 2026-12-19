@@ -58,7 +58,9 @@ done
 
 Recommended settings on 2-vCPU workers (`n2-highmem-2`): `--local-workers 1 --partitions-per-task 2` (2 concurrent streams per node matching 2 vCPUs without oversubscription).
 
-`--partitions-per-task` defaults to 2 and must be at least 2 when several workers are given: `datafusion-distributed` only sends work over the network for plans with more than one partition, so `annotate` rejects a value of 1 instead of running everything on the coordinator. With a single worker the plan also runs on the coordinator, and a warning is logged.
+`--partitions-per-task` defaults to 2 and must be at least 2 when several workers are given: `datafusion-distributed` only sends work over the network for plans with more than one partition, so `annotate` rejects a value of 1 instead of running everything on the coordinator (`build-cache` logs a warning and raises 1 to 2).
+
+> **Single-worker (`M = 1`) execution note:** `datafusion-distributed` omits its network boundary for 1-task plans and runs the entire plan in-process inside `vepyr_coord`, leaving the remote worker idle while consuming worker-equivalent RAM (for example, ~4.65 GiB RSS for `chr1 translation`) and reading raw input/cache files locally on the coordinator. To prevent accidental OOMs on lightweight coordinators (such as a 2 GiB `e2-small`), `vepyr_coord` refuses a single non-loopback `--workers` URL unless `--allow-local-exec` is passed explicitly. Loopback single-worker URLs (`127.0.0.1`, `localhost`, `::1`) and multi-worker clusters (`M >= 2`) work without the flag.
 
 ```bash
 W4="http://10.186.0.11:9001,http://10.186.0.8:9001,http://10.186.0.9:9001,http://10.186.0.10:9001"
