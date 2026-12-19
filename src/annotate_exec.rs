@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use crate::TempDirGuard;
 use crate::bgzf::{BGZF_LEVEL, BgzfEncoder};
-use crate::partitioner::BalancedPartitionSpec;
+use crate::partitioner::{BalancedPartitionSpec, RegionRange};
 
 /// Nested FORMAT column `VcfTableProvider` uses for multisample input.
 const GENOTYPES_COLUMN: &str = "genotypes";
@@ -279,7 +279,18 @@ impl ExecutionPlan for VepAnnotateExec {
         // produces it (true per-batch pipelining, O(batch) worker RAM, panic
         // propagation, and clean cancellation on consumer drop).
         builder.spawn(async move {
-            for spec in specs {
+            let t_slot = std::time::Instant::now();
+            let input_specs = specs.len();
+            let merged = coalesce_contiguous_specs(specs);
+            let queries = merged.len();
+            let chrom_setups: usize = merged
+                .iter()
+                .map(|s| {
+                    let uniq: HashSet<&str> = s.regions.iter().map(|r| r.chrom.as_str()).collect();
+                    uniq.len()
+                })
+                .sum();
+            for spec in merged {
                 if let Err(e) = annotate_one_partition(&config, &spec, &tx).await {
                     let _ = tx.send(Err(e)).await;
                     return Ok(());
@@ -288,6 +299,12 @@ impl ExecutionPlan for VepAnnotateExec {
                     return Ok(());
                 }
             }
+            log::info!(
+                "VepAnnotateExec slot done: task={task_idx} slot={partition} \
+                 input_specs={input_specs} queries={queries} chrom_setups={chrom_setups} \
+                 elapsed_s={:.3}",
+                t_slot.elapsed().as_secs_f64()
+            );
             Ok(())
         });
 
@@ -343,24 +360,149 @@ pub fn vep_annotate_desired_task_count_handler(
     Some(Ok(DesiredTaskCountEventResponse::exact(nz, desired as f64)))
 }
 
-/// `datafusion-distributed` scale-up handler: distributes the balanced
-/// intra-chromosome partitions across `ev.task_count` remote tasks using
-/// greedy byte-balanced assignment (so every remote node gets an equal byte
-/// budget, and within each task partitions are spread across `partitions_per_task`).
+/// Partition globally ordered `specs` into `num_slots` contiguous segments
+/// minimizing the maximum segment weight (painter's partition via binary search
+/// on `estimated_bytes`). Keeping each slot contiguous avoids scattering
+/// neighbouring slices of the same chromosome across different workers/streams,
+/// cutting repeated per-chromosome context setups to at most `num_slots - 1`
+/// cross-boundary splits across the entire genome.
+pub(crate) fn partition_contiguous_by_weight(
+    mut specs: Vec<BalancedPartitionSpec>,
+    num_slots: usize,
+) -> Vec<Vec<BalancedPartitionSpec>> {
+    if num_slots == 0 {
+        return Vec::new();
+    }
+    if specs.is_empty() {
+        return vec![Vec::new(); num_slots];
+    }
+    specs.sort_by_key(|s| s.partition_idx);
+    let k = num_slots.min(specs.len());
+    let weights: Vec<u64> = specs.iter().map(|s| s.estimated_bytes.max(1)).collect();
+    let mut lo = weights.iter().copied().max().unwrap_or(1);
+    let mut hi: u64 = weights.iter().copied().fold(0u64, u64::saturating_add);
+
+    let can_split = |cap: u64| -> bool {
+        let mut used = 1usize;
+        let mut acc = 0u64;
+        for &w in &weights {
+            if acc.saturating_add(w) > cap {
+                used += 1;
+                acc = w;
+                if used > k {
+                    return false;
+                }
+            } else {
+                acc = acc.saturating_add(w);
+            }
+        }
+        true
+    };
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if can_split(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let best_cap = lo;
+
+    // Materialize `k` non-empty contiguous segments within `best_cap`.
+    let n = specs.len();
+    let mut segments: Vec<Vec<BalancedPartitionSpec>> = Vec::with_capacity(k);
+    let mut cur: Vec<BalancedPartitionSpec> = Vec::new();
+    let mut acc = 0u64;
+    for (i, (spec, w)) in specs.into_iter().zip(weights).enumerate() {
+        let remaining_items = n - i;
+        let future_slots = k.saturating_sub(segments.len() + 1);
+        let must_cut = !cur.is_empty()
+            && future_slots > 0
+            && (acc.saturating_add(w) > best_cap || remaining_items == future_slots);
+        if must_cut {
+            segments.push(std::mem::take(&mut cur));
+            acc = 0;
+        }
+        acc = acc.saturating_add(w);
+        cur.push(spec);
+    }
+    if !cur.is_empty() {
+        segments.push(cur);
+    }
+    while segments.len() < num_slots {
+        segments.push(Vec::new());
+    }
+    segments
+}
+
+/// Merge consecutive `BalancedPartitionSpec`s (`next.partition_idx == prev + 1`)
+/// inside a single execution slot into one `annotate_vep()` query so each
+/// chromosome touched by the slot is prepared once instead of once per
+/// partition. Non-consecutive `partition_idx` gaps stay separate to preserve
+/// exact global ordering on the coordinator.
+pub(crate) fn coalesce_contiguous_specs(
+    mut specs: Vec<BalancedPartitionSpec>,
+) -> Vec<BalancedPartitionSpec> {
+    if specs.len() <= 1 {
+        return specs;
+    }
+    specs.sort_by_key(|s| s.partition_idx);
+    let mut merged: Vec<BalancedPartitionSpec> = Vec::with_capacity(specs.len());
+    let mut prev_idx: Option<u32> = None;
+
+    for spec in specs {
+        let contiguous = prev_idx.is_some_and(|p| spec.partition_idx == p.saturating_add(1));
+        prev_idx = Some(spec.partition_idx);
+        if contiguous && let Some(last) = merged.last_mut() {
+            last.estimated_bytes = last.estimated_bytes.saturating_add(spec.estimated_bytes);
+            for r in spec.regions {
+                append_or_merge_region(&mut last.regions, r);
+            }
+        } else {
+            merged.push(spec);
+        }
+    }
+    merged
+}
+
+fn append_or_merge_region(regions: &mut Vec<RegionRange>, next: RegionRange) {
+    if let Some(last) = regions.last_mut()
+        && last.chrom == next.chrom
+    {
+        let touches = match (last.end, next.start) {
+            (None, _) => true,
+            (Some(e), None) => {
+                let _ = e;
+                true
+            }
+            (Some(e), Some(s)) => s <= e.saturating_add(1),
+        };
+        if touches {
+            last.end = match (last.end, next.end) {
+                (None, _) | (_, None) => None,
+                (Some(a), Some(b)) => Some(a.max(b)),
+            };
+            return;
+        }
+    }
+    regions.push(next);
+}
+
+/// `datafusion-distributed` scale-up handler: partitions the ordered genomic
+/// slices into `task_count * partitions_per_task` contiguous weight-balanced
+/// slots (minimizing repeated per-chromosome context setups across the cluster),
+/// then pairs the slots across remote tasks by total weight so every worker
+/// node receives an equal share of work.
 pub fn vep_annotate_scale_up_leaf_node_handler(
     ev: ScaleUpLeafNodeEvent,
 ) -> Option<Result<ScaleUpLeafNodeEventResponse>> {
     let exec = ev.plan.downcast_ref::<VepAnnotateExec>()?;
     let task_count = ev.task_count.max(1);
     let per_task = exec.config.partitions_per_task.max(1);
+    let total_slots = task_count * per_task;
 
-    // Greedy load-balanced assignment of balanced partitions across tasks
-    // (preserves global `partition_idx` in each spec for exact deterministic ordering).
-    let mut task_loads: Vec<u64> = vec![0; task_count];
-    let mut per_task_specs: Vec<Vec<BalancedPartitionSpec>> =
-        (0..task_count).map(|_| Vec::new()).collect();
-
-    let mut sorted = if !exec.all_partitions.is_empty() {
+    let all_specs = if !exec.all_partitions.is_empty() {
         exec.all_partitions.clone()
     } else {
         // Fallback when re-scaling an already-scaled or decoded node whose
@@ -370,36 +512,44 @@ pub fn vep_annotate_scale_up_leaf_node_handler(
             .flat_map(|slots| slots.iter().flat_map(|slot| slot.iter().cloned()))
             .collect()
     };
-    sorted.sort_by_key(|a| std::cmp::Reverse(a.estimated_bytes));
 
-    for spec in sorted {
-        let min_t = task_loads
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, load)| load)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        task_loads[min_t] += spec.estimated_bytes.max(1);
-        per_task_specs[min_t].push(spec);
-    }
+    let contiguous_slots = partition_contiguous_by_weight(all_specs, total_slots);
 
-    // Within each task, sort by `partition_idx` so same-contig ranges stay
-    // adjacent (maximizing Parquet cache & transcript context locality!), then
-    // distribute across `partitions_per_task` local execution streams.
-    let tasks: Vec<Vec<Vec<BalancedPartitionSpec>>> = per_task_specs
+    // Pair the `total_slots` contiguous segments across `task_count` tasks by
+    // descending segment weight (each task takes exactly `per_task` slots), so
+    // heavier and lighter segments balance out across workers without splitting
+    // any contiguous segment.
+    let mut weighted_slots: Vec<(u64, u32, Vec<BalancedPartitionSpec>)> = contiguous_slots
         .into_iter()
-        .map(|mut specs| {
-            specs.sort_by_key(|s| s.partition_idx);
-            let mut slots: Vec<Vec<BalancedPartitionSpec>> =
-                (0..per_task).map(|_| Vec::new()).collect();
-            let chunk = specs.len().div_ceil(per_task).max(1);
-            for (idx, s) in specs.into_iter().enumerate() {
-                let slot = (idx / chunk).min(per_task - 1);
-                slots[slot].push(s);
-            }
-            slots
+        .map(|slot| {
+            let weight: u64 = slot
+                .iter()
+                .map(|s| s.estimated_bytes.max(1))
+                .fold(0u64, u64::saturating_add);
+            let first_idx = slot.first().map(|s| s.partition_idx).unwrap_or(u32::MAX);
+            (weight, first_idx, slot)
         })
         .collect();
+    weighted_slots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut task_loads: Vec<u64> = vec![0; task_count];
+    let mut tasks: Vec<Vec<Vec<BalancedPartitionSpec>>> = (0..task_count)
+        .map(|_| Vec::with_capacity(per_task))
+        .collect();
+
+    for (weight, _first_idx, slot) in weighted_slots {
+        let min_t = (0..task_count)
+            .filter(|&t| tasks[t].len() < per_task)
+            .min_by_key(|&t| (task_loads[t], tasks[t].len(), t))
+            .unwrap_or(0);
+        task_loads[min_t] = task_loads[min_t].saturating_add(weight);
+        tasks[min_t].push(slot);
+    }
+
+    // Order each task's slots deterministically by first partition_idx.
+    for task_slots in &mut tasks {
+        task_slots.sort_by_key(|s| s.first().map(|p| p.partition_idx).unwrap_or(u32::MAX));
+    }
 
     Some(Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(
         VepAnnotateExec::with_scaled_tasks(exec.config.clone(), tasks),
@@ -1060,5 +1210,140 @@ fn decode_spool_file(
         if !emit(plain) {
             return Ok(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod issue1_tests {
+    use super::*;
+
+    fn mk_spec(
+        idx: u32,
+        chrom: &str,
+        start: Option<i64>,
+        end: Option<i64>,
+        bytes: u64,
+    ) -> BalancedPartitionSpec {
+        BalancedPartitionSpec {
+            partition_idx: idx,
+            regions: vec![RegionRange {
+                chrom: chrom.to_string(),
+                start,
+                end,
+            }],
+            estimated_bytes: bytes,
+        }
+    }
+
+    #[test]
+    fn contiguous_scale_up_keeps_chrom_setups_bounded_by_chroms_plus_stream_cuts() {
+        // Simulate 32 balanced partitions across 22 chromosomes (chr1..chr10 split into 2,
+        // chr11..chr22 as single partitions — 32 total, mirroring HG002 at --partitions 32).
+        let mut specs = Vec::new();
+        let mut idx = 0u32;
+        for c in 1..=10 {
+            let chrom = format!("chr{c}");
+            specs.push(mk_spec(idx, &chrom, Some(1), Some(50_000_000), 1000));
+            idx += 1;
+            specs.push(mk_spec(idx, &chrom, Some(50_000_001), None, 1000));
+            idx += 1;
+        }
+        for c in 11..=22 {
+            let chrom = format!("chr{c}");
+            specs.push(mk_spec(idx, &chrom, None, None, 1000));
+            idx += 1;
+        }
+        assert_eq!(specs.len(), 32);
+
+        let cfg = VepAnnotateConfig {
+            vcf_path: "/in.vcf.gz".into(),
+            cache_dir: "/cache".into(),
+            fasta_path: None,
+            options_json: "{}".into(),
+            local_workers: 1,
+            desired_tasks: 4,
+            partitions_per_task: 2,
+            body_codec: BodyCodec::Zstd,
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(VepAnnotateExec::new(cfg, specs));
+        let session_cfg = SessionConfig::new();
+        let scaled = vep_annotate_scale_up_leaf_node_handler(ScaleUpLeafNodeEvent {
+            plan: &plan,
+            task_count: 4,
+            session_config: &session_cfg,
+        })
+        .unwrap()
+        .unwrap();
+        let exec = scaled.plan.downcast_ref::<VepAnnotateExec>().unwrap();
+
+        let mut total_queries = 0usize;
+        let mut total_chrom_setups = 0usize;
+        for task in &exec.tasks {
+            assert_eq!(task.len(), 2);
+            for slot in task {
+                let merged = coalesce_contiguous_specs(slot.clone());
+                assert_eq!(merged.len(), 1, "each contiguous slot merges into 1 query");
+                total_queries += merged.len();
+                let uniq: HashSet<&str> =
+                    merged[0].regions.iter().map(|r| r.chrom.as_str()).collect();
+                total_chrom_setups += uniq.len();
+            }
+        }
+        assert_eq!(total_queries, 8);
+        // 22 chromosomes with 8 streams can have at most 22 + (8 - 1) = 29 setups
+        // (down from 32+ / 53 under scattered LPT).
+        assert!(
+            total_chrom_setups <= 29,
+            "expected <= 29 chrom setups across 8 streams, got {total_chrom_setups}"
+        );
+    }
+
+    #[test]
+    fn coalesce_merges_touching_same_chrom_and_preserves_gaps() {
+        let specs = vec![
+            mk_spec(0, "chr1", Some(1), Some(100), 10),
+            mk_spec(1, "chr1", Some(101), Some(200), 20),
+            mk_spec(2, "chr1", Some(500), Some(600), 30),
+            mk_spec(4, "chr2", Some(1), Some(50), 40), // non-consecutive idx=4 (gap at 3)
+        ];
+        let merged = coalesce_contiguous_specs(specs);
+        assert_eq!(merged.len(), 2);
+        // First group: idx 0,1,2 -> touching [1..100]+[101..200] merged to [1..200], gap [500..600] kept!
+        assert_eq!(merged[0].partition_idx, 0);
+        assert_eq!(merged[0].estimated_bytes, 60);
+        assert_eq!(
+            merged[0].regions,
+            vec![
+                RegionRange {
+                    chrom: "chr1".into(),
+                    start: Some(1),
+                    end: Some(200),
+                },
+                RegionRange {
+                    chrom: "chr1".into(),
+                    start: Some(500),
+                    end: Some(600),
+                },
+            ]
+        );
+        // Second group: idx 4 stays separate because idx 3 is missing.
+        assert_eq!(merged[1].partition_idx, 4);
+        assert_eq!(merged[1].estimated_bytes, 40);
+    }
+
+    #[test]
+    fn partition_contiguous_by_weight_balances_unequal_slices() {
+        let specs = vec![
+            mk_spec(0, "chr1", Some(1), Some(10), 100),
+            mk_spec(1, "chr1", Some(11), Some(20), 100),
+            mk_spec(2, "chr1", Some(21), Some(30), 100),
+            mk_spec(3, "chr1", Some(31), Some(40), 300),
+        ];
+        let segs = partition_contiguous_by_weight(specs, 2);
+        assert_eq!(segs.len(), 2);
+        let w0: u64 = segs[0].iter().map(|s| s.estimated_bytes).sum();
+        let w1: u64 = segs[1].iter().map(|s| s.estimated_bytes).sum();
+        assert_eq!(w0, 300);
+        assert_eq!(w1, 300);
     }
 }
