@@ -22,20 +22,20 @@ An exhaustive end-to-end verification suite (**110+ distinct scenarios**) was ex
 - **Full-genome HG002 (`4,096,123` variants) & full-`chr1` 7-entity cache: PASS.**
   - Full HG002 from 2 GiB `master` completed in **242.9 s** (`.vcf.zst`, `1.29 GB`, `134.4 MiB` coordinator RSS) and **280.9 s** (`.vcf.gz`, `1.76 GB`, `114.5 MiB` coordinator RSS; `bgzip -t` PASS, `tabix -p vcf` PASS in `72 s`, `bcftools view -H` = `4,096,123` rows), both matching canonical VEP 116 SHA-256 `5fee6224bf135d80075712141cc06194e0730fa253ff8b131a9d25d661647ee9`.
   - Full `chr1` 7-entity build on `M=4` completed cleanly with `worker-1` peak RSS (`VmHWM`) at only **`1,775.0 MiB`** on a 16 GiB VM, with `translation_core` scaling **3.25×** (`48.37 s → 14.89 s`) and `translation_sift` (`22.45M` rows) scaling **3.26×** (`221.00 s → 67.78 s`) across `M=1,2,4` with identical SHA-256.
-- **8 actionable findings uncovered** (2 bugs, 4 operational/UX risks, 2 consistency/performance observations), none of which cause silent output corruption.
+- **8 actionable findings uncovered** (2 bugs, 4 operational/UX risks, 2 consistency/performance observations), none of which cause silent output corruption. **Findings F-01 through F-07 have since been fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)**; **F-08** is tracked in [Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1).
 
 ### Summary of Findings
 
-| ID | Severity | Area | Summary | Code Location |
-|---|---|---|---|---|
-| **F-01** | Bug | `annotate` | CSI-only index (`.csi`) accepted by partition planner, falls back to 1 partition (`est_bytes=1`), then crashes workers with `invalid tabix header` | `src/partitioner.rs:65-69, 126-127` |
-| **F-02** | Bug | `build-cache` | Non-existent `--chrom` (e.g., `--chrom 999`) silently exits `rc=0` with `rows=0` and creates `reference_policy.json` + empty entity dir, diverging from single-node `vepyr.build_cache` (`ValueError`) and `annotate` (`rc=1`) | `src/cache_build.rs:328-399` |
-| **F-03** | Risk (Leak) | `annotate` & `build-cache` | `SIGINT` (`Ctrl+C`) exits immediately without unwinding `TempDirGuard`/`TempFileGuard`, leaking orphan spool dirs (`vepyr_dist_spool_*` / `vepyr_pqspool_*`) in `TMPDIR` (up to `1.3–2.5 GiB` per interrupted large run) | `src/bin/vepyr_coord.rs:231-232` |
-| **F-04** | Risk (OOM) | `build-cache` (`M=1`) | Passing 1 worker (`M=1`) runs the entire plan **in-process on the coordinator** (worker receives 0 work), driving coordinator RSS to **4,649.8 MiB** on `chr1 translation` (vs `643.6–730.0 MiB` at `M=2/4`) — guaranteed OOM on a 2 GiB coordinator | `src/lib.rs:215-230` |
-| **F-05** | Risk (Recovery) | `build-cache` (`--overwrite`) | `CacheReferencePolicy::preserve` parses Parquet footers of *all* existing `.parquet` shards across all 7 entities (including the target shard being overwritten), so a corrupt shard blocks `--overwrite` recovery until manually removed | `src/cache_metadata.rs:172-192` |
-| **F-06** | UX Risk | `annotate` | Unrecognized `--out` extensions (e.g., `.bcf`, `.bz2`) silently fall back to uncompressed plain VCF text instead of rejecting or warning | `src/bin/vepyr_coord.rs:50-58` |
-| **F-07** | Consistency | CLI / Planner | Asymmetric validation: `annotate` fails on `M>1, ppt=1` but accepts `--local-workers 0`; `build-cache` silently upgrades `ppt=0` and `ppt=1` to `2` on `M>1`, and only `translation_*` calls `ensure_plan_uses_workers` | `src/bin/vepyr_coord.rs:178, 305`; `src/cache_build.rs:336-344, 532, 667` |
-| **F-08** | Perf Note | `annotate` | `P=512` on `chr22` (50,861 variants) stays bit-exact with bounded FDs but slows down **26.5×** (`185.27 s` vs `7.00 s` at `P=2`) due to per-partition chromosome context reload (confirms Issue #1) | `src/annotate_exec.rs` |
+| ID | Severity | Status | Area | Summary | Code Location |
+|---|---|---|---|---|---|
+| **F-01** | Bug | **Fixed in PR #21** | `annotate` | CSI-only index (`.csi`) accepted by partition planner, falls back to 1 partition (`est_bytes=1`), then crashes workers with `invalid tabix header` | `src/partitioner.rs:65-69, 126-127` |
+| **F-02** | Bug | **Fixed in PR #21** | `build-cache` | Non-existent `--chrom` (e.g., `--chrom 999`) silently exits `rc=0` with `rows=0` and creates `reference_policy.json` + empty entity dir, diverging from single-node `vepyr.build_cache` (`ValueError`) and `annotate` (`rc=1`) | `src/cache_build.rs:328-399` |
+| **F-03** | Risk (Leak) | **Fixed in PR #21** | `annotate` & `build-cache` | `SIGINT` (`Ctrl+C`) exits immediately without unwinding `TempDirGuard`/`TempFileGuard`, leaking orphan spool dirs (`vepyr_dist_spool_*` / `vepyr_pqspool_*`) in `TMPDIR` (up to `1.3–2.5 GiB` per interrupted large run) | `src/bin/vepyr_coord.rs:231-232` |
+| **F-04** | Risk (OOM) | **Fixed in PR #21** | `build-cache` (`M=1`) | Passing 1 worker (`M=1`) runs the entire plan **in-process on the coordinator** (worker receives 0 work), driving coordinator RSS to **4,649.8 MiB** on `chr1 translation` (vs `643.6–730.0 MiB` at `M=2/4`) — guaranteed OOM on a 2 GiB coordinator | `src/lib.rs:215-230` |
+| **F-05** | Risk (Recovery) | **Fixed in PR #21** | `build-cache` (`--overwrite`) | `CacheReferencePolicy::preserve` parses Parquet footers of *all* existing `.parquet` shards across all 7 entities (including the target shard being overwritten), so a corrupt shard blocks `--overwrite` recovery until manually removed | `src/cache_metadata.rs:172-192` |
+| **F-06** | UX Risk | **Fixed in PR #21** | `annotate` | Unrecognized `--out` extensions (e.g., `.bcf`, `.bz2`) silently fall back to uncompressed plain VCF text instead of rejecting or warning | `src/bin/vepyr_coord.rs:50-58` |
+| **F-07** | Consistency | **Fixed in PR #21** | CLI / Planner | Asymmetric validation: `annotate` fails on `M>1, ppt=1` but accepts `--local-workers 0`; `build-cache` silently upgrades `ppt=0` and `ppt=1` to `2` on `M>1`, and only `translation_*` calls `ensure_plan_uses_workers` | `src/bin/vepyr_coord.rs:178, 305`; `src/cache_build.rs:336-344, 532, 667` |
+| **F-08** | Perf Note | **Open ([Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1))** | `annotate` | `P=512` on `chr22` (50,861 variants) stays bit-exact with bounded FDs but slows down **26.5×** (`185.27 s` vs `7.00 s` at `P=2`) due to per-partition chromosome context reload | `src/annotate_exec.rs` |
 
 ---
 
@@ -114,15 +114,16 @@ An exhaustive end-to-end verification suite (**110+ distinct scenarios**) was ex
   4. `ensure_plan_uses_workers` is called in `annotate`, `TranslationCore`, and `TranslationSift`, but omitted in `Variation` (both warm pass and build pass, `src/cache_build.rs:418, 532`) and `Transcript`/`Exon`/`Regulatory`/`Motif` (`src/cache_build.rs:667`).
 - **Recommended Fix:** Reject `--local-workers 0` and `--partitions-per-task 0` in `clap` (`value_parser = clap::value_parser!(usize).range(1..)`), align `M>1, ppt=1` behavior between `annotate` and `build-cache`, and call `ensure_plan_uses_workers` uniformly on every `build-cache` entity plan.
 
-### F-08 (Performance Note): High Partition Count Context-Reload Overhead (`P=512`)
+### F-08 (Performance Note — Tracked in [Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1)): High Partition Count Context-Reload Overhead (`P=512`)
 
+- **Tracking Issue:** [biodatageeks/vepyr-distributed#1](https://github.com/biodatageeks/vepyr-distributed/issues/1) (*perf: avoid repeating chromosome setup for every partition*)
 - **Test ID:** `B07_partitions_512`
 - **Observed Behavior:** On `chr22` (50,861 variants, `M=4`, `ppt=2`):
   - `P=1`: `11.29 s`
   - `P=2`: `7.00 s`
   - `P=16` (default for `M=4, ppt=2`): `9.80 s`
   - `P=512` (`MAX_PARTITIONS`): **`185.27 s`** (**26.5×** slower than `P=2`)
-- **Verification:** Output SHA-256 remained 100% bit-exact (`19efe3c74723b858...`) and coordinator stayed well within FD limits. This empirically quantifies the per-partition chromosome context reload overhead tracked in Issue #1 and validates PR #13's reduction of default partitions from `4 × M × ppt` to `2 × M × ppt`.
+- **Verification:** Output SHA-256 remained 100% bit-exact (`19efe3c74723b858...`) and coordinator stayed well within FD limits. This empirically quantifies the per-partition chromosome context reload overhead tracked in [Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1) and validates PR #13's reduction of default partitions from `4 × M × ppt` to `2 × M × ppt`.
 
 ---
 
@@ -294,13 +295,13 @@ Single-node `vepyr.build_cache` (`vepyr 0.11.0`, `partitions=2`) built all 7 ent
 
 ## 5. Prioritized Recommendations & Suggested CI Additions
 
-1. **Fix F-01 (`src/partitioner.rs`):** Reject `.csi` indexes at plan time with an explicit message pointing users to `tabix -p vcf`. Add a unit test passing a `.vcf.gz.csi`-only fixture to `plan_balanced_vcf_partitions`.
-2. **Fix F-02 (`src/cache_build.rs`):** Validate that `--chrom` exists in the raw Ensembl cache before creating `reference_policy.json` or entity directories, matching single-node `vepyr.build_cache` (`ValueError`).
-3. **Fix F-03 (`src/bin/vepyr_coord.rs`):** Add a `tokio::signal::ctrl_c()` handler so `TempDirGuard` and `TempFileGuard` clean up spool directories (`vepyr_dist_spool_*`, `vepyr_pqspool_*`) on `SIGINT`.
-4. **Address F-05 (`src/cache_metadata.rs`):** Skip reconciling the specific target shard path when `--overwrite` is enabled so corrupt shards can be rebuilt in-place.
-5. **Tighten F-06 & F-07 (`src/bin/vepyr_coord.rs`, `src/cache_build.rs`):** Reject unsupported output extensions (`.bcf`, `.bz2`, `.xz`) and zero values for `--local-workers` / `--partitions-per-task`, align `M>1, ppt=1` error/warn policy across subcommands, and invoke `ensure_plan_uses_workers` uniformly across all 7 cache entities.
-6. **Document F-04 (`docs/cluster-deployment.md`):** Add an explicit note that `--workers` with a single endpoint (`M=1`) runs in-process inside `vepyr_coord` (up to `4.65 GiB` RSS on `chr1 translation`), so lightweight coordinators must use `M >= 2`.
-7. **Add Lightweight CI Regression Tests (`tests/distributed_integration.rs`):**
+1. **~~Fix F-01~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** `src/partitioner.rs` rejects non-`.tbi` (`.csi`) indexes at plan time with an explicit `tabix -p vcf` message; covered by `partitioner_rejects_csi_only_index`.
+2. **~~Fix F-02~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** Workers (`EnsemblCacheScanExec` & `VepVariationBuildExec`) validate that the requested contig directory exists in raw cache and entity directory creation is deferred until write time, keeping thin-coordinator deployments working; covered by `build_cache_rejects_missing_chrom_and_zero_partitions_per_task`.
+3. **~~Fix F-03~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** `src/bin/vepyr_coord.rs` catches `tokio::signal::ctrl_c()` and drops `TempDirGuard`/`TempFileGuard` cleanly before exiting with code `130`; covered by `cli_sigint_cleans_up_spool_and_temp_files`.
+4. **~~Address F-05~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** `CacheReferencePolicy::preserve` skips reconciling the target shard path when `--overwrite` is enabled; covered by `overwrite_skips_corrupt_target_shard_only` and `build_cache_overwrite_recovers_corrupt_target_shard`.
+5. **~~Tighten F-06 & F-07~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** Unsupported `--out` extensions and zero values for `--local-workers`/`--partitions-per-task` are rejected, and `ensure_plan_uses_workers` is invoked uniformly across all 7 cache entities.
+6. **~~Address F-04~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** Single non-loopback `--workers` (`M = 1`) now requires explicit `--allow-local-exec` and is documented in `docs/cluster-deployment.md`.
+7. **Track F-08 ([Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1)):** Avoid repeating per-chromosome setup across partitions belonging to the same chromosome on a worker stream (and/or load region-scoped context in upstream `datafusion-bio-functions`).
+8. **Additional Lightweight CI Regression Tests (`tests/distributed_integration.rs`):**
    - Multisample VCF (3 samples, mixed ploidy, variable `FORMAT`) + sites-only VCF + symbolic `<DEL>`/`*` + >65 KiB `INFO` line (multi-block BGZF record) + empty 0-variant VCF.
-   - CSI-only index plan-time rejection (`F-01`) and non-existent `--chrom` rejection (`F-02`).
-   - `build-cache` concurrent multi-chrom manifest `flock` test and corrupt-shard `--overwrite` recovery (`F-05`).
+   - `build-cache` concurrent multi-chrom manifest `flock` test.
