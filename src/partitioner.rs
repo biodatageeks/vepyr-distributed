@@ -12,7 +12,9 @@ use datafusion_bio_format_core::partition_balancer::{
 };
 use datafusion_bio_format_vcf::storage::estimate_sizes_from_tbi;
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
-use datafusion_bio_function_vep::cache::manifest::{ChromManifest, canonical_chrom_label};
+use datafusion_bio_function_vep::cache::manifest::{
+    CHROM_MANIFEST_FILE, ChromManifest, canonical_chrom_label,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -207,10 +209,26 @@ fn resolve_env_weight(name: &str, default: f64, max: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn read_manifest_if_present(entity_dir: &Path, entity_name: &str) -> Option<ChromManifest> {
+    let manifest_path = entity_dir.join(CHROM_MANIFEST_FILE);
+    if !manifest_path.exists() {
+        return None;
+    }
+    match ChromManifest::read_from_entity_dir(entity_dir) {
+        Ok(manifest) if !manifest.entries.is_empty() => Some(manifest),
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!(
+                "Failed to read {entity_name} cache manifest '{}': {e}; falling back to unweighted or secondary cost estimate",
+                manifest_path.display()
+            );
+            None
+        }
+    }
+}
+
 fn load_manifest_exon_rows(cache_dir: &Path) -> Option<HashMap<String, f64>> {
-    if let Ok(manifest) = ChromManifest::read_from_entity_dir(&cache_dir.join("exon"))
-        && !manifest.entries.is_empty()
-    {
+    if let Some(manifest) = read_manifest_if_present(&cache_dir.join("exon"), "exon") {
         return Some(
             manifest
                 .entries
@@ -219,9 +237,7 @@ fn load_manifest_exon_rows(cache_dir: &Path) -> Option<HashMap<String, f64>> {
                 .collect(),
         );
     }
-    if let Ok(manifest) = ChromManifest::read_from_entity_dir(&cache_dir.join("transcript"))
-        && !manifest.entries.is_empty()
-    {
+    if let Some(manifest) = read_manifest_if_present(&cache_dir.join("transcript"), "transcript") {
         return Some(
             manifest
                 .entries
