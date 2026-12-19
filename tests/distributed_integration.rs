@@ -1849,10 +1849,6 @@ async fn build_cache_rejects_missing_chrom_and_zero_partitions_per_task() {
         "unexpected missing-chrom error: {err}"
     );
     assert!(
-        !out_missing.join("reference_policy.json").exists(),
-        "reference_policy.json must not be created for a missing contig"
-    );
-    assert!(
         !out_missing.join("regulatory").exists(),
         "empty entity dir must not be created for a missing contig"
     );

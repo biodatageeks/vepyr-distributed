@@ -384,21 +384,6 @@ pub async fn build_distributed_cache_chrom(
     // remote worker validates its local raw cache against the exact same release.
     scan_cfg.expected_cache_version = Some(cache_version.clone());
 
-    // Fail fast on a missing contig (matching single-node `vepyr.build_cache`)
-    // before writing `reference_policy.json` or creating an empty entity dir.
-    let chrom_dir = std::path::Path::new(raw_cache_root).join(&source_chrom);
-    if !chrom_dir.is_dir() {
-        let available = provider_schema
-            .metadata()
-            .get("bio.vep.chromosomes")
-            .cloned()
-            .unwrap_or_else(|| "[]".to_string());
-        return Err(DataFusionError::Plan(format!(
-            "Requested contig '{chrom}' (directory '{source_chrom}') not present in raw cache \
-             '{raw_cache_root}'; available contigs: {available}"
-        )));
-    }
-
     // Root metadata first, like the single-node build: a destination converted
     // from another native cache is refused before any shard is touched.
     // When `--overwrite` is set, skip reconciling the target shard itself so a
@@ -409,9 +394,6 @@ pub async fn build_distributed_cache_chrom(
         std::path::Path::new(output_dir),
         overwrite.then_some(shard_path.as_path()),
     )?;
-    std::fs::create_dir_all(&entity_dir).map_err(|e| {
-        DataFusionError::Execution(format!("Failed to create '{}': {e}", entity_dir.display()))
-    })?;
 
     let table_name = "ensembl_src";
     if target != CacheEntity::TranslationSift {
@@ -766,10 +748,20 @@ pub async fn build_distributed_cache_chrom(
                     let out_batch = RecordBatch::try_new(Arc::clone(&out_schema), cols)?;
                     let w = match writer.as_mut() {
                         Some(w) => w,
-                        None => writer.insert(ContextParquetShardWriter::create(
-                            tmp_guard.path(),
-                            Arc::clone(&out_schema),
-                        )?),
+                        None => {
+                            if let Some(parent) = tmp_guard.path().parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    DataFusionError::Execution(format!(
+                                        "Failed to create '{}': {e}",
+                                        parent.display()
+                                    ))
+                                })?;
+                            }
+                            writer.insert(ContextParquetShardWriter::create(
+                                tmp_guard.path(),
+                                Arc::clone(&out_schema),
+                            )?)
+                        }
                     };
                     w.write(&out_batch)?;
                     rows_written += out_batch.num_rows();
@@ -850,10 +842,20 @@ async fn write_context_stream(
         let out_batch = RecordBatch::try_new(Arc::clone(&out_schema), batch.columns().to_vec())?;
         let w = match writer.as_mut() {
             Some(w) => w,
-            None => writer.insert(ContextParquetShardWriter::create(
-                tmp_guard.path(),
-                Arc::clone(&out_schema),
-            )?),
+            None => {
+                if let Some(parent) = tmp_guard.path().parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to create '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                writer.insert(ContextParquetShardWriter::create(
+                    tmp_guard.path(),
+                    Arc::clone(&out_schema),
+                )?)
+            }
         };
         w.write(&out_batch)?;
         rows_written += out_batch.num_rows();
@@ -973,6 +975,12 @@ fn update_manifest_atomic(
     chrom: &str,
     entry_opt: Option<ChromDatasetEntry>,
 ) -> Result<()> {
+    if entry_opt.is_none() && !entity_dir.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(entity_dir).map_err(|e| {
+        DataFusionError::Execution(format!("Failed to create '{}': {e}", entity_dir.display()))
+    })?;
     let lock_path = entity_dir.join(".chrom_manifest.lock");
     let lock_file = std::fs::OpenOptions::new()
         .create(true)

@@ -229,6 +229,11 @@ pub async fn collect_parquet_chunks(
     }
     let props = Arc::new(props_builder.build());
 
+    if let Some(parent) = out_tmp.path().parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            DataFusionError::Execution(format!("Failed to create '{}': {e}", parent.display()))
+        })?;
+    }
     let out_file = File::create(out_tmp.path())
         .map_err(|e| DataFusionError::Execution(format!("create output shard failed: {e}")))?;
     let out_buf = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
