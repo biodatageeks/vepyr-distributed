@@ -171,6 +171,43 @@ impl StaticWorkerResolver {
     }
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Reject targeting a single remote worker unless `allow_local_exec` is set.
+///
+/// `datafusion-distributed` omits its network boundary for 1-task plans and
+/// runs the entire plan in-process inside the coordinator, leaving the remote
+/// worker idle while consuming full worker RAM and local disk paths on the
+/// coordinator (up to ~4.65 GiB RSS on `chr1 translation`). Loopback single-
+/// worker endpoints (`localhost`, `127.0.0.1`, `::1`) are always permitted.
+pub fn ensure_single_worker_allowed(
+    worker_urls: &[String],
+    allow_local_exec: bool,
+) -> Result<(), DataFusionError> {
+    let resolver = StaticWorkerResolver::from_strings(worker_urls)?;
+    if resolver.urls.len() != 1 || allow_local_exec {
+        return Ok(());
+    }
+    let only = &resolver.urls[0];
+    if is_loopback_url(only) {
+        return Ok(());
+    }
+    Err(DataFusionError::Configuration(format!(
+        "A single remote worker ('{only}') cannot be targeted over Arrow Flight because \
+         datafusion-distributed executes 1-task plans in-process inside the coordinator \
+         (requiring worker-equivalent RAM and local data paths while leaving the remote \
+         worker idle); pass at least 2 --workers for distributed execution, or pass \
+         --allow-local-exec to run locally in the coordinator"
+    )))
+}
+
 #[async_trait]
 impl WorkerResolver for StaticWorkerResolver {
     fn get_urls(&self) -> Result<Vec<Url>, DataFusionError> {
@@ -287,6 +324,45 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0].as_str(), "http://10.186.0.11:9001/");
         assert_eq!(urls[1].as_str(), "http://10.186.0.8:9001/");
+    }
+
+    #[test]
+    fn single_remote_worker_requires_allow_local_exec() {
+        // Single remote IP or hostname is rejected without --allow-local-exec
+        for ep in [
+            "http://10.186.0.11:9001",
+            "10.186.0.11:9001",
+            "worker-1:9001",
+        ] {
+            let err = ensure_single_worker_allowed(&[ep.to_string()], false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--allow-local-exec"), "{ep}: {err}");
+            assert!(ensure_single_worker_allowed(&[ep.to_string()], true).is_ok());
+        }
+        // Single loopback endpoint is allowed without the flag
+        for ep in [
+            "http://127.0.0.1:9001",
+            "127.0.0.1:9001",
+            "http://localhost:9001",
+            "http://[::1]:9001",
+        ] {
+            assert!(
+                ensure_single_worker_allowed(&[ep.to_string()], false).is_ok(),
+                "loopback '{ep}' must be allowed"
+            );
+        }
+        // Multi-worker cluster is always allowed without the flag
+        assert!(
+            ensure_single_worker_allowed(
+                &[
+                    "http://10.186.0.11:9001".to_string(),
+                    "http://10.186.0.8:9001".to_string()
+                ],
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]

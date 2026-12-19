@@ -1794,3 +1794,434 @@ async fn two_worker_translation_build_never_writes_a_partial_shard() {
     h1.abort();
     h2.abort();
 }
+
+/// F-01: A CSI-only index (.vcf.gz.csi without .tbi) must be rejected cleanly
+/// at partition-planning time rather than falling back to est_bytes=1 and
+/// crashing workers with `invalid tabix header`.
+#[tokio::test]
+async fn partitioner_rejects_csi_only_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_vcf = fixture_vep115_dir().join("multi_block_chr22.vcf.gz");
+    let dst_vcf = tmp.path().join("csi_only.vcf.gz");
+    fs::copy(&src_vcf, &dst_vcf).unwrap();
+    // Place a .csi sibling file without any .tbi so `discover_vcf_index` finds CSI.
+    fs::write(tmp.path().join("csi_only.vcf.gz.csi"), b"CSI\x01dummy").unwrap();
+
+    let err = plan_balanced_vcf_partitions(dst_vcf.to_str().unwrap(), 4, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Unsupported VCF index") && err.contains("tabix -p vcf"),
+        "unexpected error for CSI-only VCF: {err}"
+    );
+}
+
+/// F-02 & F-07: Requesting a non-existent chromosome in `build-cache` must
+/// fail before creating `reference_policy.json` or an empty entity dir, and
+/// `partitions_per_task = 0` must be rejected explicitly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn build_cache_rejects_missing_chrom_and_zero_partitions_per_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = fixture_vep115_dir();
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    // Missing contig "999"
+    let out_missing = tmp.path().join("missing_chrom_out");
+    let err = build_distributed_cache_chrom(
+        &workers,
+        fixture.to_str().unwrap(),
+        out_missing.to_str().unwrap(),
+        "regulatory",
+        "ensembl",
+        "999",
+        2,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("not present in raw cache"),
+        "unexpected missing-chrom error: {err}"
+    );
+    assert!(
+        !out_missing.join("reference_policy.json").exists(),
+        "reference_policy.json must not be created for a missing contig"
+    );
+    assert!(
+        !out_missing.join("regulatory").exists(),
+        "empty entity dir must not be created for a missing contig"
+    );
+
+    // partitions_per_task == 0
+    let out_zero = tmp.path().join("ppt0_out");
+    let err_zero = build_distributed_cache_chrom(
+        &workers,
+        fixture.to_str().unwrap(),
+        out_zero.to_str().unwrap(),
+        "regulatory",
+        "ensembl",
+        "22",
+        0,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_zero.contains("--partitions-per-task must be at least 1"),
+        "unexpected ppt=0 error: {err_zero}"
+    );
+
+    h1.abort();
+    h2.abort();
+}
+
+/// F-05: A corrupt/truncated pre-existing Parquet shard blocks a non-overwrite
+/// build, but `--overwrite` skips reconciling the target shard so it can be
+/// rebuilt cleanly in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn build_cache_overwrite_recovers_corrupt_target_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = fixture_vep115_dir();
+    let out = tmp.path().join("corrupt_recovery");
+    let target = out.join("regulatory/chr22.parquet");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"CORRUPT_TRUNCATED_SHARD").unwrap();
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    // Without --overwrite, fails before replacing.
+    assert!(
+        build_distributed_cache_chrom(
+            &workers,
+            fixture.to_str().unwrap(),
+            out.to_str().unwrap(),
+            "regulatory",
+            "ensembl",
+            "22",
+            2,
+            None,
+            false,
+            false,
+        )
+        .await
+        .is_err()
+    );
+
+    // With --overwrite, skips reconciling the corrupt target shard and rebuilds it cleanly.
+    let res = build_distributed_cache_chrom(
+        &workers,
+        fixture.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "regulatory",
+        "ensembl",
+        "22",
+        2,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(res.rows > 0, "rebuilt regulatory shard should have rows");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&target).unwrap()).unwrap();
+    assert_eq!(
+        usize::try_from(reader.metadata().file_metadata().num_rows()).unwrap(),
+        res.rows
+    );
+
+    h1.abort();
+    h2.abort();
+}
+
+/// F-04, F-06, F-07: CLI validation for unrecognized `--out` extensions,
+/// `--local-workers 0`, `--partitions-per-task 0`, and single non-loopback
+/// worker URL without/with `--allow-local-exec`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_validation_for_extensions_zero_flags_and_single_remote_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = fixture_vep115_dir();
+    let vcf = fixture.join("multi_block_chr22.vcf.gz");
+    let dummy_cache = tmp.path().join("cache");
+    let dummy_fasta = tmp.path().join("ref.fa");
+    let coord = env!("CARGO_BIN_EXE_vepyr_coord");
+
+    // F-06: unsupported output extension (.bcf) is rejected before execution
+    let out_bcf = tmp.path().join("bad.bcf");
+    let res_bcf = tokio::process::Command::new(coord)
+        .args([
+            "annotate",
+            "--workers",
+            "http://127.0.0.1:19991,http://127.0.0.1:19992",
+            "--vcf",
+            vcf.to_str().unwrap(),
+            "--cache",
+            dummy_cache.to_str().unwrap(),
+            "--fasta",
+            dummy_fasta.to_str().unwrap(),
+            "--out",
+            out_bcf.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!res_bcf.status.success());
+    let stderr_bcf = String::from_utf8_lossy(&res_bcf.stderr);
+    assert!(
+        stderr_bcf.contains("Unsupported output extension"),
+        "expected unsupported-extension error, got: {stderr_bcf}"
+    );
+    assert!(!out_bcf.exists());
+
+    // F-07: --local-workers 0 and --partitions-per-task 0 rejected by clap
+    for flag in ["--local-workers", "--partitions-per-task"] {
+        let res = tokio::process::Command::new(coord)
+            .args([
+                "annotate",
+                "--workers",
+                "http://127.0.0.1:19991,http://127.0.0.1:19992",
+                "--vcf",
+                vcf.to_str().unwrap(),
+                "--cache",
+                dummy_cache.to_str().unwrap(),
+                "--fasta",
+                dummy_fasta.to_str().unwrap(),
+                "--out",
+                tmp.path().join("o.vcf.gz").to_str().unwrap(),
+                flag,
+                "0",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(!res.status.success(), "{flag} 0 must fail");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("at least 1"),
+            "{flag} 0 error should mention >= 1: {stderr}"
+        );
+    }
+
+    let res_bc_ppt0 = tokio::process::Command::new(coord)
+        .args([
+            "build-cache",
+            "--workers",
+            "http://127.0.0.1:19991,http://127.0.0.1:19992",
+            "--raw-cache",
+            fixture.to_str().unwrap(),
+            "--out",
+            tmp.path().join("bc_ppt0").to_str().unwrap(),
+            "--entity",
+            "regulatory",
+            "--source-type",
+            "ensembl",
+            "--chrom",
+            "22",
+            "--partitions-per-task",
+            "0",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!res_bc_ppt0.status.success());
+    assert!(
+        String::from_utf8_lossy(&res_bc_ppt0.stderr).contains("at least 1"),
+        "build-cache --partitions-per-task 0 stderr: {}",
+        String::from_utf8_lossy(&res_bc_ppt0.stderr)
+    );
+
+    // F-04: single non-loopback worker URL is rejected without --allow-local-exec
+    let out_remote = tmp.path().join("remote_single");
+    let res_remote_deny = tokio::process::Command::new(coord)
+        .args([
+            "build-cache",
+            "--workers",
+            "http://10.186.0.11:9001",
+            "--raw-cache",
+            fixture.to_str().unwrap(),
+            "--out",
+            out_remote.to_str().unwrap(),
+            "--entity",
+            "regulatory",
+            "--source-type",
+            "ensembl",
+            "--chrom",
+            "22",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!res_remote_deny.status.success());
+    let stderr_deny = String::from_utf8_lossy(&res_remote_deny.stderr);
+    assert!(
+        stderr_deny.contains("--allow-local-exec"),
+        "expected --allow-local-exec guidance, got: {stderr_deny}"
+    );
+    assert!(!out_remote.exists());
+
+    // F-04: with --allow-local-exec, the same single non-loopback URL runs locally
+    // inside the coordinator without contacting 10.186.0.11:9001 and builds the shard.
+    let res_remote_allow = tokio::process::Command::new(coord)
+        .args([
+            "build-cache",
+            "--workers",
+            "http://10.186.0.11:9001",
+            "--raw-cache",
+            fixture.to_str().unwrap(),
+            "--out",
+            out_remote.to_str().unwrap(),
+            "--entity",
+            "regulatory",
+            "--source-type",
+            "ensembl",
+            "--chrom",
+            "22",
+            "--allow-local-exec",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        res_remote_allow.status.success(),
+        "build-cache with --allow-local-exec failed: {}",
+        String::from_utf8_lossy(&res_remote_allow.stderr)
+    );
+    assert!(out_remote.join("regulatory/chr22.parquet").exists());
+}
+
+/// F-03: Interrupting `vepyr_coord` with SIGINT mid-stream must drop
+/// `TempDirGuard` and `TempFileGuard` cleanly (no orphan spool dirs in TMPDIR
+/// and no leftover `.tmp.*` files in the output directory) and exit with 130.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_sigint_cleans_up_spool_and_temp_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache_dir, fasta) = write_cli_inputs(tmp.path()).await;
+    let spool_tmp = tmp.path().join("isolated_tmpdir");
+    let out_dir = tmp.path().join("out_dir");
+    fs::create_dir_all(&spool_tmp).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_path = out_dir.join("sigint_test.vcf.gz");
+
+    // Spawn 2 workers whose session builder delays briefly before executing so
+    // the coordinator deterministically creates its TempFileGuard + spool dir
+    // and blocks waiting on the Flight stream when SIGINT arrives.
+    async fn spawn_slow_worker() -> (String, tokio::task::JoinHandle<()>) {
+        let worker = Worker::from_session_builder(|ctx: WorkerQueryContext| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            Ok(ctx
+                .builder
+                .with_distributed_user_codec(VepDistributedCodec)
+                .build())
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(worker.into_worker_server())
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    let (w1_url, h1) = spawn_slow_worker().await;
+    let (w2_url, h2) = spawn_slow_worker().await;
+
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vepyr_coord"))
+        .env("TMPDIR", &spool_tmp)
+        .args([
+            "annotate",
+            "--workers",
+            &format!("{w1_url},{w2_url}"),
+            "--vcf",
+            fixture_vep115_dir()
+                .join("multi_block_chr22.vcf.gz")
+                .to_str()
+                .unwrap(),
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--fasta",
+            fasta.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--overwrite",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until `vepyr_coord` has actually created the spool dir in TMPDIR
+    // (confirming we interrupt *during* `stream_vcf_chunks_to_writer`).
+    let mut saw_spool = false;
+    for _ in 0..100 {
+        let entries: Vec<_> = fs::read_dir(&spool_tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        if entries.iter().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("vepyr_dist_spool_")
+        }) {
+            saw_spool = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_spool,
+        "coordinator never created spool directory in TMPDIR"
+    );
+
+    let pid = child.id().expect("child pid");
+    let kill_status = std::process::Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("vepyr_coord must exit promptly on SIGINT")
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "expected exit code 130 on SIGINT, got {:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let leftover_spool: Vec<_> = fs::read_dir(&spool_tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover_spool.is_empty(),
+        "orphan spool entries left in TMPDIR after SIGINT: {leftover_spool:?}"
+    );
+    let leftover_out: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover_out.is_empty(),
+        "orphan output/temp files left in out_dir after SIGINT: {leftover_out:?}"
+    );
+
+    h1.abort();
+    h2.abort();
+}

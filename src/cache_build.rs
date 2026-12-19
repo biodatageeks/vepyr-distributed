@@ -328,6 +328,11 @@ pub async fn build_distributed_cache_chrom(
     let source_chrom = chrom.strip_prefix("chr").unwrap_or(chrom).to_string();
     let manifest_chrom = canonical_chrom_label(chrom);
     let desired_tasks = worker_urls.len().max(1);
+    if partitions_per_task == 0 {
+        return Err(DataFusionError::Configuration(
+            "--partitions-per-task must be at least 1 (got 0)".to_string(),
+        ));
+    }
     // With one partition per task the plan's leaf has a single output
     // partition, so DataFusion needs no `CoalescePartitionsExec` above it and
     // the distributed planner inserts no network boundary: the whole plan
@@ -340,7 +345,7 @@ pub async fn build_distributed_cache_chrom(
         );
         2
     } else {
-        partitions_per_task.max(1)
+        partitions_per_task
     };
     let total_partitions = desired_tasks * partitions_per_task;
 
@@ -379,12 +384,30 @@ pub async fn build_distributed_cache_chrom(
     // remote worker validates its local raw cache against the exact same release.
     scan_cfg.expected_cache_version = Some(cache_version.clone());
 
+    // Fail fast on a missing contig (matching single-node `vepyr.build_cache`)
+    // before writing `reference_policy.json` or creating an empty entity dir.
+    let chrom_dir = std::path::Path::new(raw_cache_root).join(&source_chrom);
+    if !chrom_dir.is_dir() {
+        let available = provider_schema
+            .metadata()
+            .get("bio.vep.chromosomes")
+            .cloned()
+            .unwrap_or_else(|| "[]".to_string());
+        return Err(DataFusionError::Plan(format!(
+            "Requested contig '{chrom}' (directory '{source_chrom}') not present in raw cache \
+             '{raw_cache_root}'; available contigs: {available}"
+        )));
+    }
+
     // Root metadata first, like the single-node build: a destination converted
     // from another native cache is refused before any shard is touched.
+    // When `--overwrite` is set, skip reconciling the target shard itself so a
+    // corrupt or truncated shard can be rebuilt in place.
     preserve_root_metadata(
         provider_schema.as_ref(),
         std::path::Path::new(raw_cache_root),
         std::path::Path::new(output_dir),
+        overwrite.then_some(shard_path.as_path()),
     )?;
     std::fs::create_dir_all(&entity_dir).map_err(|e| {
         DataFusionError::Execution(format!("Failed to create '{}': {e}", entity_dir.display()))
@@ -416,15 +439,17 @@ pub async fn build_distributed_cache_chrom(
                     OR \"gnomADe\" IS NOT NULL"
             );
             let warm_df = ctx.sql(&warm_sql).await?;
+            let warm_plan = warm_df.create_physical_plan().await?;
+            ensure_plan_uses_workers(&warm_plan, worker_urls.len())?;
             if show_plan {
-                let p = warm_df.clone().create_physical_plan().await?;
                 println!(
                     "=== Distributed Warm-Tier SQL Plan ({entity} {chrom}) ===\n{}",
-                    display_plan_ascii(p.as_ref(), false)
+                    display_plan_ascii(warm_plan.as_ref(), false)
                 );
             }
             let mut warm_starts: BTreeSet<i64> = BTreeSet::new();
-            let mut warm_stream = warm_df.execute_stream().await?;
+            let mut warm_stream =
+                datafusion::physical_plan::execute_stream(warm_plan, ctx.task_ctx())?;
             while let Some(b) = warm_stream.next().await {
                 let batch = b?;
                 let start_arr = cast(batch.column(0).as_ref(), &DataType::Int64).map_err(|e| {
@@ -530,6 +555,7 @@ pub async fn build_distributed_cache_chrom(
                 .sql("SELECT part_idx, tier, seq, rows, pq_chunk FROM var_build")
                 .await?;
             let plan = df.create_physical_plan().await?;
+            ensure_plan_uses_workers(&plan, worker_urls.len())?;
             if show_plan {
                 println!(
                     "=== Distributed Variation Build Plan ({entity} {chrom}) ===\n{}",
@@ -665,6 +691,7 @@ pub async fn build_distributed_cache_chrom(
                 frame.select_columns(&keep_refs)?
             };
             let plan = frame.create_physical_plan().await?;
+            ensure_plan_uses_workers(&plan, worker_urls.len())?;
             if show_plan {
                 println!(
                     "=== Distributed Cache Export Plan ({entity} {chrom}) ===\n{}",

@@ -157,7 +157,16 @@ impl CacheReferencePolicy {
     /// Write the policy to `output`, refusing to relabel a destination that was
     /// converted from a different native cache, or that holds a shard that
     /// contradicts it.
-    pub fn preserve(&self, native_root: &Path, output: &Path) -> Result<()> {
+    ///
+    /// When `skip_shard` is `Some(path)` (used by `--overwrite`), that specific
+    /// target shard is skipped during reconciliation so a corrupt or truncated
+    /// shard can be rebuilt in place while all other shards are still checked.
+    pub fn preserve(
+        &self,
+        native_root: &Path,
+        output: &Path,
+        skip_shard: Option<&Path>,
+    ) -> Result<()> {
         let needs_write = match Self::read(output)? {
             Some(existing) if existing == *self => false,
             Some(existing) => {
@@ -178,6 +187,9 @@ impl CacheReferencePolicy {
             for entry in entries {
                 let path = entry?.path();
                 if path.extension().and_then(|ext| ext.to_str()) != Some("parquet") {
+                    continue;
+                }
+                if skip_shard.is_some_and(|skip| skip == path) {
                     continue;
                 }
                 self.reconcile(&read_shard_schema(&path)?).map_err(|error| {
@@ -275,8 +287,13 @@ pub fn preserve_chromosome_synonyms(raw: &Path, output: &Path) -> Result<()> {
 
 /// Refresh both root files from the native cache before any shard is written,
 /// as the single-node build does for every entity.
-pub fn preserve_root_metadata(native_schema: &Schema, raw: &Path, output: &Path) -> Result<()> {
-    CacheReferencePolicy::from_native_schema(native_schema)?.preserve(raw, output)?;
+pub fn preserve_root_metadata(
+    native_schema: &Schema,
+    raw: &Path,
+    output: &Path,
+    skip_shard: Option<&Path>,
+) -> Result<()> {
+    CacheReferencePolicy::from_native_schema(native_schema)?.preserve(raw, output, skip_shard)?;
     preserve_chromosome_synonyms(raw, output)
 }
 
@@ -311,7 +328,7 @@ mod tests {
         let (raw, out) = (tmp.path().join("raw"), tmp.path().join("out"));
         std::fs::create_dir_all(&raw).unwrap();
         std::fs::write(raw.join("info.txt"), "bam\tx.bam\n").unwrap();
-        preserve_root_metadata(&native_schema("merged", Some("true")), &raw, &out).unwrap();
+        preserve_root_metadata(&native_schema("merged", Some("true")), &raw, &out, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(out.join(REFERENCE_POLICY_FILE)).unwrap(),
             "{\n  \"schema_version\": 1,\n  \"cache_source_type\": \"merged\",\n  \"cache_version\": \"116\",\n  \"bam_edited\": true\n}\n"
@@ -324,5 +341,36 @@ mod tests {
         let err =
             CacheReferencePolicy::from_native_schema(&native_schema("merged", None)).unwrap_err();
         assert!(err.to_string().contains("BAM policy"), "{err}");
+    }
+
+    #[test]
+    fn overwrite_skips_corrupt_target_shard_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (raw, out) = (tmp.path().join("raw"), tmp.path().join("out"));
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::write(raw.join("info.txt"), "bam\tx.bam\n").unwrap();
+        let target = out.join("variation/chr22.parquet");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"NOT_A_PARQUET_FILE").unwrap();
+
+        let schema = native_schema("merged", Some("true"));
+        // Without skipping the target shard, reconciliation fails on the corrupt footer.
+        let err = preserve_root_metadata(&schema, &raw, &out, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to read Parquet shard schema"), "{err}");
+
+        // Skipping the target shard allows `--overwrite` recovery.
+        preserve_root_metadata(&schema, &raw, &out, Some(&target)).unwrap();
+        assert!(out.join(REFERENCE_POLICY_FILE).exists());
+
+        // A corrupt shard in a *different* entity is still rejected.
+        let other = out.join("exon/chr22.parquet");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, b"ALSO_CORRUPT").unwrap();
+        let err2 = preserve_root_metadata(&schema, &raw, &out, Some(&target))
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("exon/chr22.parquet"), "{err2}");
     }
 }
