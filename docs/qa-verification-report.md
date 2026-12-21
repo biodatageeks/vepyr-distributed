@@ -1,8 +1,11 @@
 # Distributed QA & Verification Report (`annotate` and `build-cache`)
 
 - **Repository:** `biodatageeks/vepyr-distributed`
-- **Commit Under Test:** `ada5d0bad8fd48d67c5b0304a4cd8ea1942d3f24` (`origin/main`, post-PRs `#6`–`#19`)
-- **Date:** 2026-12-18 – 2026-12-19
+- **Initial Commit Under Test:** `ada5d0bad8fd48d67c5b0304a4cd8ea1942d3f24` (`origin/main`, post-PRs `#6`–`#19`, where F-01 through F-08 were identified)
+- **Remediation Commits (included in `main` / this branch):**
+  - [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21) (`c0bb9cb`) — fixes **F-01** through **F-07**
+  - [PR #22](https://github.com/biodatageeks/vepyr-distributed/pull/22) (`5060ed7`, including merged [PR #23](https://github.com/biodatageeks/vepyr-distributed/pull/23)) — fixes **F-08** ([Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1) contiguous slot coalescing & [Issue #2](https://github.com/biodatageeks/vepyr-distributed/issues/2) exon-density cost weighting)
+- **Date:** 2026-12-18 – 2026-12-21
 - **Primary Cluster (`x86_64`):** 5-node GCP cluster (`europe-central2-a`):
   - `master`: `e2-small` (2 vCPU, 2 GiB RAM, coordinator-only, no external IP)
   - `worker-1`..`worker-4`: 4× `n2-highmem-2` (2 vCPU, 16 GiB RAM, 60 GB local SSD `/data` each)
@@ -22,11 +25,11 @@ An exhaustive end-to-end verification suite (**110+ distinct scenarios**) was ex
 - **Full-genome HG002 (`4,096,123` variants) & full-`chr1` 7-entity cache: PASS.**
   - Full HG002 from 2 GiB `master` completed in **242.9 s** (`.vcf.zst`, `1.29 GB`, `134.4 MiB` coordinator RSS) and **280.9 s** (`.vcf.gz`, `1.76 GB`, `114.5 MiB` coordinator RSS; `bgzip -t` PASS, `tabix -p vcf` PASS in `72 s`, `bcftools view -H` = `4,096,123` rows), both matching canonical VEP 116 SHA-256 `5fee6224bf135d80075712141cc06194e0730fa253ff8b131a9d25d661647ee9`.
   - Full `chr1` 7-entity build on `M=4` completed cleanly with `worker-1` peak RSS (`VmHWM`) at only **`1,775.0 MiB`** on a 16 GiB VM, with `translation_core` scaling **3.25×** (`48.37 s → 14.89 s`) and `translation_sift` (`22.45M` rows) scaling **3.26×** (`221.00 s → 67.78 s`) across `M=1,2,4` with identical SHA-256.
-- **8 actionable findings uncovered** (2 bugs, 4 operational/UX risks, 2 consistency/performance observations), none of which cause silent output corruption. **Findings F-01 through F-07 have since been fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)**; **F-08** is tracked in [Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1).
+- **8 actionable findings uncovered** (2 bugs, 4 operational/UX risks, 2 consistency/performance observations), none of which cause silent output corruption. **All 8 findings have since been resolved on `main`:** **F-01 through F-07** in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21) (`c0bb9cb`) and **F-08** in [PR #22](https://github.com/biodatageeks/vepyr-distributed/pull/22) (`5060ed7`).
 
 ### Summary of Findings
 
-| ID | Severity | Status | Area | Summary | Code Location |
+| ID | Severity | Status | Area | Summary | Code Location (at `ada5d0b`) |
 |---|---|---|---|---|---|
 | **F-01** | Bug | **Fixed in PR #21** | `annotate` | CSI-only index (`.csi`) accepted by partition planner, falls back to 1 partition (`est_bytes=1`), then crashes workers with `invalid tabix header` | `src/partitioner.rs:65-69, 126-127` |
 | **F-02** | Bug | **Fixed in PR #21** | `build-cache` | Non-existent `--chrom` (e.g., `--chrom 999`) silently exits `rc=0` with `rows=0` and creates `reference_policy.json` + empty entity dir, diverging from single-node `vepyr.build_cache` (`ValueError`) and `annotate` (`rc=1`) | `src/cache_build.rs:328-399` |
@@ -35,7 +38,7 @@ An exhaustive end-to-end verification suite (**110+ distinct scenarios**) was ex
 | **F-05** | Risk (Recovery) | **Fixed in PR #21** | `build-cache` (`--overwrite`) | `CacheReferencePolicy::preserve` parses Parquet footers of *all* existing `.parquet` shards across all 7 entities (including the target shard being overwritten), so a corrupt shard blocks `--overwrite` recovery until manually removed | `src/cache_metadata.rs:172-192` |
 | **F-06** | UX Risk | **Fixed in PR #21** | `annotate` | Unrecognized `--out` extensions (e.g., `.bcf`, `.bz2`) silently fall back to uncompressed plain VCF text instead of rejecting or warning | `src/bin/vepyr_coord.rs:50-58` |
 | **F-07** | Consistency | **Fixed in PR #21** | CLI / Planner | Asymmetric validation: `annotate` fails on `M>1, ppt=1` but accepts `--local-workers 0`; `build-cache` silently upgrades `ppt=0` and `ppt=1` to `2` on `M>1`, and only `translation_*` calls `ensure_plan_uses_workers` | `src/bin/vepyr_coord.rs:178, 305`; `src/cache_build.rs:336-344, 532, 667` |
-| **F-08** | Perf Note | **Open ([Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1))** | `annotate` | `P=512` on `chr22` (50,861 variants) stays bit-exact with bounded FDs but slows down **26.5×** (`185.27 s` vs `7.00 s` at `P=2`) due to per-partition chromosome context reload | `src/annotate_exec.rs` |
+| **F-08** | Perf Note | **Fixed in PR #22** | `annotate` | `P=512` on `chr22` (50,861 variants) stayed bit-exact with bounded FDs but slowed down **26.5×** (`185.27 s` vs `7.00 s` at `P=2`) due to per-partition chromosome context reload; fixed via contiguous slot coalescing (`211.57 s → 6.19 s`, `34.2×` faster) | `src/annotate_exec.rs` |
 
 ---
 
@@ -114,16 +117,20 @@ An exhaustive end-to-end verification suite (**110+ distinct scenarios**) was ex
   4. `ensure_plan_uses_workers` is called in `annotate`, `TranslationCore`, and `TranslationSift`, but omitted in `Variation` (both warm pass and build pass, `src/cache_build.rs:418, 532`) and `Transcript`/`Exon`/`Regulatory`/`Motif` (`src/cache_build.rs:667`).
 - **Recommended Fix:** Reject `--local-workers 0` and `--partitions-per-task 0` in `clap` (`value_parser = clap::value_parser!(usize).range(1..)`), align `M>1, ppt=1` behavior between `annotate` and `build-cache`, and call `ensure_plan_uses_workers` uniformly on every `build-cache` entity plan.
 
-### F-08 (Performance Note — Tracked in [Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1)): High Partition Count Context-Reload Overhead (`P=512`)
+### F-08 (Performance Note — Fixed in [PR #22](https://github.com/biodatageeks/vepyr-distributed/pull/22)): High Partition Count Context-Reload Overhead (`P=512`)
 
-- **Tracking Issue:** [biodatageeks/vepyr-distributed#1](https://github.com/biodatageeks/vepyr-distributed/issues/1) (*perf: avoid repeating chromosome setup for every partition*)
+- **Tracking Issue & Fix:** [biodatageeks/vepyr-distributed#1](https://github.com/biodatageeks/vepyr-distributed/issues/1) (*perf: avoid repeating chromosome setup for every partition*) — fixed in [PR #22](https://github.com/biodatageeks/vepyr-distributed/pull/22) (`5060ed7`, also including [Issue #2](https://github.com/biodatageeks/vepyr-distributed/issues/2) / [PR #23](https://github.com/biodatageeks/vepyr-distributed/pull/23) exon-density cost weighting).
 - **Test ID:** `B07_partitions_512`
-- **Observed Behavior:** On `chr22` (50,861 variants, `M=4`, `ppt=2`):
+- **Observed Behavior (at `ada5d0b`):** On `chr22` (50,861 variants, `M=4`, `ppt=2`):
   - `P=1`: `11.29 s`
   - `P=2`: `7.00 s`
   - `P=16` (default for `M=4, ppt=2`): `9.80 s`
   - `P=512` (`MAX_PARTITIONS`): **`185.27 s`** (**26.5×** slower than `P=2`)
-- **Verification:** Output SHA-256 remained 100% bit-exact (`19efe3c74723b858...`) and coordinator stayed well within FD limits. This empirically quantifies the per-partition chromosome context reload overhead tracked in [Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1) and validates PR #13's reduction of default partitions from `4 × M × ppt` to `2 × M × ppt`.
+- **Post-PR #22 Verification (5-node GCP cluster, `M=4`, `ppt=2`, `lw=1`):**
+  - `chr22` (`P=512`): **`211.57 s → 6.19 s`** (**34.2× faster**), chromosome setups `512 → 8` (`-98.4%`), sum worker `VmHWM` `12,195 MB → 4,797 MB` (`-60.7%`), exact SHA-256 `19efe3c74723b858…`.
+  - `chr1` (`P=16`, 2 interleaved reps): **`30.10 s → 23.33 s`** (`-22.5%`), setups `16 → 8`, sum worker `VmHWM` `-23.3%`, exact SHA-256 `e9703e5e…`.
+  - `HG002` WGS (`P=32` / `P=64`): **`244.53 s → 220.55 s`** (`-9.8%`, `53 → 29` setups) and **`254.24 s → 221.21 s`** (`-13.0%`, sum `VmHWM` `-13.4%`); exon-density cost weighting (`β = 0.10`) further cut whole-genome `finish_gap` by `53.5–55.6%` (`33.4 → 15.5 s` at `P=16`, `39.2 → 17.4 s` at `P=32`) and `idle_total` by `30–40%` (`6.26% → 4.41%` / `6.85% → 4.11%`), exact SHA-256 `5fee6224bf135d80…`.
+- **Note on upstream scope:** Single-stream peak RSS remains dominated (~95%) by full-chromosome context loading inside upstream `datafusion-bio-functions`, which is separate from `vepyr-distributed`.
 
 ---
 
@@ -279,7 +286,7 @@ Single-node `vepyr.build_cache` (`vepyr 0.11.0`, `partitions=2`) built all 7 ent
 
 ## 4. Local Cargo Test Suite & Cross-Architecture Parity (`arm64` vs `x86_64`)
 
-- **`cargo test --all-targets` (`arm64` Apple M5, Rust 1.95):** **53/53 PASS** (40 unit tests + 13 integration tests, `3.92 s`).
+- **`cargo test --all-targets` (`arm64` Apple M5, Rust 1.95):** **53/53 PASS** at `ada5d0b` (40 unit + 13 integration, `3.92 s`), expanded to **75/75 PASS** on `main` (`5060ed7`: 53 lib unit + 2 CLI unit + 20 integration) after PR #21 and PR #22.
 - **Cross-Architecture Bit-Exact Parity (`arm64` Apple M5 vs `x86_64` GCP):**
 
 | Workload (`chr22`) | Metric | `arm64` (Apple M5) | `x86_64` (GCP Cluster) | Match |
@@ -301,7 +308,7 @@ Single-node `vepyr.build_cache` (`vepyr 0.11.0`, `partitions=2`) built all 7 ent
 4. **~~Address F-05~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** `CacheReferencePolicy::preserve` skips reconciling the target shard path when `--overwrite` is enabled; covered by `overwrite_skips_corrupt_target_shard_only` and `build_cache_overwrite_recovers_corrupt_target_shard`.
 5. **~~Tighten F-06 & F-07~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** Unsupported `--out` extensions and zero values for `--local-workers`/`--partitions-per-task` are rejected, and `ensure_plan_uses_workers` is invoked uniformly across all 7 cache entities.
 6. **~~Address F-04~~ (Fixed in [PR #21](https://github.com/biodatageeks/vepyr-distributed/pull/21)):** Single non-loopback `--workers` (`M = 1`) now requires explicit `--allow-local-exec` and is documented in `docs/cluster-deployment.md`.
-7. **Track F-08 ([Issue #1](https://github.com/biodatageeks/vepyr-distributed/issues/1)):** Avoid repeating per-chromosome setup across partitions belonging to the same chromosome on a worker stream (and/or load region-scoped context in upstream `datafusion-bio-functions`).
+7. **~~Track F-08~~ (Fixed in [PR #22](https://github.com/biodatageeks/vepyr-distributed/pull/22), `5060ed7`):** `vep_annotate_scale_up_leaf_node_handler` and `VepAnnotateExec::execute` assign contiguous weight-balanced slots and coalesce adjacent partitions within each slot (cutting `chr22 P=512` from `211.57 s → 6.19 s` and `HG002 P=32` setups from `53 → 29`), and `plan_balanced_vcf_partitions_with_cache` weights multi-contig partitions by exon density (`exon/chrom_manifest.json`); covered by `contiguous_slot_tests`, `two_worker_contiguous_merge_coalesces_adjacent_partitions_bit_exact`, and `two_worker_multi_chrom_coalesced_slot_preserves_order_bit_exact`. *(Upstream region-scoped context loading in `datafusion-bio-functions` remains separate.)*
 8. **Additional Lightweight CI Regression Tests (`tests/distributed_integration.rs`):**
    - Multisample VCF (3 samples, mixed ploidy, variable `FORMAT`) + sites-only VCF + symbolic `<DEL>`/`*` + >65 KiB `INFO` line (multi-block BGZF record) + empty 0-variant VCF.
    - `build-cache` concurrent multi-chrom manifest `flock` test.
