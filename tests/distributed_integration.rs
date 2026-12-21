@@ -2406,3 +2406,397 @@ async fn two_worker_contiguous_merge_coalesces_adjacent_partitions_bit_exact() {
     h1.abort();
     h2.abort();
 }
+
+/// Clone a single-chromosome Parquet file (re-tagging its `chrom` column) while
+/// preserving Arrow schema and Parquet key-value metadata.
+fn clone_parquet_file_with_chrom(src: &Path, dst: &Path, new_chrom_bare: &str) {
+    use arrow::array::{LargeStringArray, StringViewArray};
+    use arrow::datatypes::DataType;
+    use parquet::arrow::ArrowWriter;
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(src).unwrap()).unwrap();
+    let schema = builder.schema().clone();
+    let kv = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .cloned();
+    let chrom_col = schema.index_of("chrom").unwrap();
+    let reader = builder.build().unwrap();
+
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut props_builder = parquet::file::properties::WriterProperties::builder();
+    if let Some(meta) = kv {
+        props_builder = props_builder.set_key_value_metadata(Some(meta));
+    }
+    let mut writer = ArrowWriter::try_new(
+        File::create(dst).unwrap(),
+        schema.clone(),
+        Some(props_builder.build()),
+    )
+    .unwrap();
+
+    for batch_res in reader {
+        let batch = batch_res.unwrap();
+        let n = batch.num_rows();
+        let col = batch.column(chrom_col);
+        let new_col: arrow::array::ArrayRef = match col.data_type() {
+            DataType::Utf8 => {
+                let arr = col.as_any().downcast_ref::<StringArray>().unwrap();
+                let vals: Vec<Option<String>> = (0..n)
+                    .map(|i| {
+                        (!arr.is_null(i)).then(|| {
+                            if arr.value(i).starts_with("chr") {
+                                format!("chr{new_chrom_bare}")
+                            } else {
+                                new_chrom_bare.to_string()
+                            }
+                        })
+                    })
+                    .collect();
+                Arc::new(StringArray::from(vals))
+            }
+            DataType::Utf8View => {
+                let arr = col.as_any().downcast_ref::<StringViewArray>().unwrap();
+                let vals: Vec<Option<String>> = (0..n)
+                    .map(|i| {
+                        (!arr.is_null(i)).then(|| {
+                            if arr.value(i).starts_with("chr") {
+                                format!("chr{new_chrom_bare}")
+                            } else {
+                                new_chrom_bare.to_string()
+                            }
+                        })
+                    })
+                    .collect();
+                Arc::new(StringViewArray::from(vals))
+            }
+            DataType::LargeUtf8 => {
+                let arr = col.as_any().downcast_ref::<LargeStringArray>().unwrap();
+                let vals: Vec<Option<String>> = (0..n)
+                    .map(|i| {
+                        (!arr.is_null(i)).then(|| {
+                            if arr.value(i).starts_with("chr") {
+                                format!("chr{new_chrom_bare}")
+                            } else {
+                                new_chrom_bare.to_string()
+                            }
+                        })
+                    })
+                    .collect();
+                Arc::new(LargeStringArray::from(vals))
+            }
+            other => panic!("unexpected chrom column type: {other:?}"),
+        };
+        let mut cols = batch.columns().to_vec();
+        cols[chrom_col] = new_col;
+        let rewritten = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        writer.write(&rewritten).unwrap();
+    }
+    writer.close().unwrap();
+}
+
+fn clone_entity_chr22_as_chr21(cache_dir: &Path, entity: &str) {
+    use datafusion_bio_function_vep::cache::manifest::{ChromDatasetEntry, ChromManifest};
+
+    let entity_dir = cache_dir.join(entity);
+    let mut manifest = ChromManifest::read_from_entity_dir(&entity_dir).unwrap();
+    let src_entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.chrom == "chr22" || e.chrom == "22")
+        .cloned()
+        .unwrap();
+    let src_path = entity_dir.join(&src_entry.dataset);
+    let dst_dataset = src_entry.dataset.replace("chr22", "chr21");
+    let dst_path = entity_dir.join(&dst_dataset);
+
+    if src_path.is_dir() {
+        fs::create_dir_all(&dst_path).unwrap();
+        for entry in fs::read_dir(&src_path).unwrap() {
+            let entry = entry.unwrap();
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("parquet") {
+                clone_parquet_file_with_chrom(&p, &dst_path.join(entry.file_name()), "21");
+            }
+        }
+    } else {
+        clone_parquet_file_with_chrom(&src_path, &dst_path, "21");
+    }
+
+    manifest.entries.insert(
+        0,
+        ChromDatasetEntry {
+            chrom: if src_entry.chrom.starts_with("chr") {
+                "chr21".to_string()
+            } else {
+                "21".to_string()
+            },
+            dataset: dst_dataset,
+            rows: src_entry.rows,
+        },
+    );
+    manifest.write_to_entity_dir(&entity_dir).unwrap();
+}
+
+/// Multi-chromosome E2E: when `chr21` and `chr22` touch inside a single
+/// coalesced execution slot (6 specs across 4 slots on 2 workers so one slot
+/// merges `[chr21 tail, chr22 head]` into a single `annotate_vep()` query),
+/// distributed output preserves exact `chr21 -> chr22` record order and matches
+/// single-node `annotate_vep()` bit-for-bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_multi_chrom_coalesced_slot_preserves_order_bit_exact() {
+    use datafusion::arrow::array::UInt32Array;
+    use futures::StreamExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = fixture_vep115_dir();
+    let cache_dir = tmp.path().join("parquet_cache_2chrom");
+
+    let (w1_url, h1) = spawn_localhost_worker().await;
+    let (w2_url, h2) = spawn_localhost_worker().await;
+    let workers = vec![w1_url, w2_url];
+
+    for entity in ["transcript", "exon", "regulatory", "variation"] {
+        build_distributed_cache_chrom(
+            &workers,
+            fixture.to_str().unwrap(),
+            cache_dir.to_str().unwrap(),
+            entity,
+            "ensembl",
+            "22",
+            2,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        clone_entity_chr22_as_chr21(&cache_dir, entity);
+    }
+
+    // Build a two-chromosome VCF (26 records on chr21 followed by 26 records on chr22).
+    let mut fixture_text = String::new();
+    std::io::Read::read_to_string(
+        &mut noodles_bgzf::Reader::new(File::open(fixture.join("test_chr22.vcf.gz")).unwrap()),
+        &mut fixture_text,
+    )
+    .unwrap();
+    let mut two_chrom_vcf = String::new();
+    let mut chr22_records = Vec::new();
+    for line in fixture_text.lines() {
+        if line.starts_with("##contig=<ID=chr22") {
+            two_chrom_vcf.push_str("##contig=<ID=chr21,length=46709983>\n");
+            two_chrom_vcf.push_str(line);
+            two_chrom_vcf.push('\n');
+        } else if line.starts_with('#') {
+            two_chrom_vcf.push_str(line);
+            two_chrom_vcf.push('\n');
+        } else if !line.is_empty() {
+            chr22_records.push(line.to_string());
+        }
+    }
+    for rec in &chr22_records {
+        two_chrom_vcf.push_str(&rec.replacen("chr22\t", "chr21\t", 1));
+        two_chrom_vcf.push('\n');
+    }
+    for rec in &chr22_records {
+        two_chrom_vcf.push_str(rec);
+        two_chrom_vcf.push('\n');
+    }
+    let vcf_path = tmp.path().join("two_chrom_chr21_chr22.vcf");
+    fs::write(&vcf_path, two_chrom_vcf).unwrap();
+
+    let options_json = serde_json::to_string(&json!({
+        "cache_format": "parquet",
+        "check_existing": true,
+        "preserve_record_layout": true,
+        "hgvs": false,
+        "everything": false
+    }))
+    .unwrap();
+
+    // 1. Single-node upstream reference output.
+    let single_ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    register_vep_functions(&single_ctx);
+    let single_provider = VcfTableProvider::new(
+        vcf_path.to_str().unwrap().to_string(),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap()
+    .with_record_layout()
+    .unwrap();
+    single_ctx
+        .register_table("vcf_2chrom", Arc::new(single_provider))
+        .unwrap();
+    let escaped_cache = cache_dir.to_str().unwrap().replace('\'', "''");
+    let escaped_opts = options_json.replace('\'', "''");
+    let single_batches = single_ctx
+        .sql(&format!(
+            "SELECT chrom, start, \"end\", id, ref, alt, qual, filter, \
+             \"_vcf_raw_info\", \"_vcf_info_keys\", \"_vcf_format_keys\", \"CSQ\" \
+             FROM annotate_vep('vcf_2chrom', '{escaped_cache}', 'parquet', '{escaped_opts}')"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut ref_bytes = Vec::new();
+    let mut ref_rows = 0u64;
+    for b in &single_batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
+        ref_rows += b.num_rows() as u64;
+        let lines =
+            batch_to_vcf_lines_for_file_format(b, &["CSQ".to_string()], &[], &[], false, "VCFv4.2")
+                .unwrap();
+        for l in lines {
+            ref_bytes.extend_from_slice(l.line.as_bytes());
+            ref_bytes.push(b'\n');
+        }
+    }
+    assert_eq!(ref_rows, 52);
+    let ref_sha = hex::encode(Sha256::digest(&ref_bytes));
+
+    // 2. Six equal-weight contiguous specs across chr21 (0, 1, 2) and chr22 (3, 4, 5)
+    //    on 2 workers x 2 slots (= 4 slots). Painter's partition produces slots
+    //    [0, 1], [2, 3], [4], [5] so slot [2, 3] coalesces chr21 tail + chr22 head
+    //    into a single multi-chromosome `annotate_vep()` query.
+    let specs = vec![
+        BalancedPartitionSpec {
+            partition_idx: 0,
+            regions: vec![RegionRange {
+                chrom: "chr21".into(),
+                start: None,
+                end: Some(15_000_899),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 1,
+            regions: vec![RegionRange {
+                chrom: "chr21".into(),
+                start: Some(15_000_900),
+                end: Some(15_003_999),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 2,
+            regions: vec![RegionRange {
+                chrom: "chr21".into(),
+                start: Some(15_004_000),
+                end: None,
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 3,
+            regions: vec![RegionRange {
+                chrom: "chr22".into(),
+                start: None,
+                end: Some(15_000_899),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 4,
+            regions: vec![RegionRange {
+                chrom: "chr22".into(),
+                start: Some(15_000_900),
+                end: Some(15_003_999),
+            }],
+            estimated_bytes: 100,
+        },
+        BalancedPartitionSpec {
+            partition_idx: 5,
+            regions: vec![RegionRange {
+                chrom: "chr22".into(),
+                start: Some(15_004_000),
+                end: None,
+            }],
+            estimated_bytes: 100,
+        },
+    ];
+
+    let ann_cfg = VepAnnotateConfig {
+        vcf_path: vcf_path.to_str().unwrap().to_string(),
+        cache_dir: cache_dir.to_str().unwrap().to_string(),
+        fasta_path: None,
+        options_json,
+        local_workers: 1,
+        desired_tasks: 2,
+        partitions_per_task: 2,
+        body_codec: BodyCodec::Zstd,
+    };
+    let ctx = build_coordinator_context(&workers, 2).unwrap();
+    ctx.register_table(
+        "vep_2chrom_coalesce",
+        Arc::new(VepAnnotateTableProvider::new(ann_cfg, specs)),
+    )
+    .unwrap();
+    let plan = ctx
+        .sql("SELECT * FROM vep_2chrom_coalesce")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let mut raw_stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx()).unwrap();
+    let schema = raw_stream.schema();
+
+    let mut observed_batches = Vec::new();
+    let mut distinct_pids = std::collections::BTreeSet::new();
+    while let Some(batch_res) = raw_stream.next().await {
+        let batch = batch_res.unwrap();
+        let pids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            distinct_pids.insert(pids.value(row));
+        }
+        observed_batches.push(batch);
+    }
+
+    // 6 specs across 4 slots coalesce into 4 executed queries (pid 2 covers both chr21 tail and chr22 head).
+    assert_eq!(
+        distinct_pids.len(),
+        4,
+        "expected 4 coalesced queries across 4 slots (including chr21+chr22 straddling slot), got {distinct_pids:?}"
+    );
+    assert!(
+        distinct_pids.contains(&2) && !distinct_pids.contains(&3),
+        "spec 3 (chr22 head) must have coalesced into spec 2 (chr21 tail): {distinct_pids:?}"
+    );
+
+    let replay_stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(observed_batches.into_iter().map(Ok)),
+        ),
+    );
+    let mut dist_bytes = Vec::new();
+    let stats = stream_vcf_chunks_to_writer(replay_stream, &mut dist_bytes, false)
+        .await
+        .unwrap();
+    assert_eq!(stats.total_rows, ref_rows);
+    assert_eq!(
+        stats.body_sha256.as_deref(),
+        Some(ref_sha.as_str()),
+        "multi-chromosome coalesced annotation (chr21+chr22 in one slot) must match single-node SHA-256 bit-for-bit"
+    );
+    assert_eq!(dist_bytes, ref_bytes);
+
+    h1.abort();
+    h2.abort();
+}
