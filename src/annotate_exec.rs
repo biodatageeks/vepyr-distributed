@@ -469,22 +469,14 @@ pub(crate) fn coalesce_contiguous_specs(
 fn append_or_merge_region(regions: &mut Vec<RegionRange>, next: RegionRange) {
     if let Some(last) = regions.last_mut()
         && last.chrom == next.chrom
+        && let (Some(e), Some(s)) = (last.end, next.start)
+        && s == e.saturating_add(1)
     {
-        let touches = match (last.end, next.start) {
-            (None, _) => true,
-            (Some(e), None) => {
-                let _ = e;
-                true
-            }
-            (Some(e), Some(s)) => s <= e.saturating_add(1),
-        };
-        if touches {
-            last.end = match (last.end, next.end) {
-                (None, _) | (_, None) => None,
-                (Some(a), Some(b)) => Some(a.max(b)),
-            };
-            return;
-        }
+        // Only coalesce strictly adjacent 1-based closed intervals (`s == e + 1`).
+        // Open-bound (`None`) or overlapping intervals stay separate so coalescing
+        // can never drop a prefix or silently alter record multiplicity.
+        last.end = next.end;
+        return;
     }
     regions.push(next);
 }
@@ -1214,7 +1206,7 @@ fn decode_spool_file(
 }
 
 #[cfg(test)]
-mod issue1_tests {
+mod contiguous_slot_tests {
     use super::*;
 
     fn mk_spec(
@@ -1290,11 +1282,12 @@ mod issue1_tests {
             }
         }
         assert_eq!(total_queries, 8);
-        // 22 chromosomes with 8 streams can have at most 22 + (8 - 1) = 29 setups
-        // (down from 32+ / 53 under scattered LPT).
-        assert!(
-            total_chrom_setups <= 29,
-            "expected <= 29 chrom setups across 8 streams, got {total_chrom_setups}"
+        // General upper bound is `22 + (8 - 1) = 29`; for this even 32-slice
+        // fixture each slot gets 4 consecutive slices aligned on chrom
+        // boundaries, hitting the exact minimum of 22 setups.
+        assert_eq!(
+            total_chrom_setups, 22,
+            "expected exact 22 chrom setups for this aligned fixture (bound <= 29)"
         );
     }
 
@@ -1329,6 +1322,111 @@ mod issue1_tests {
         // Second group: idx 4 stays separate because idx 3 is missing.
         assert_eq!(merged[1].partition_idx, 4);
         assert_eq!(merged[1].estimated_bytes, 40);
+    }
+
+    #[test]
+    fn coalesce_does_not_merge_overlaps_or_open_starts_and_preserves_multi_chrom_order() {
+        // Overlapping ranges (`s <= e`) and open `next.start = None` stay separate,
+        // while touching same-chrom tails across multi-chrom specs merge in order.
+        let specs = vec![
+            mk_spec(0, "chr21", Some(100), Some(200), 10),
+            mk_spec(1, "chr21", Some(150), Some(300), 10), // overlaps previous -> keep separate
+            mk_spec(2, "chr21", None, Some(400), 10),      // open start -> keep separate
+            BalancedPartitionSpec {
+                partition_idx: 3,
+                regions: vec![
+                    RegionRange {
+                        chrom: "chr21".into(),
+                        start: Some(401),
+                        end: None,
+                    },
+                    RegionRange {
+                        chrom: "chr22".into(),
+                        start: Some(1),
+                        end: Some(500),
+                    },
+                ],
+                estimated_bytes: 20,
+            },
+            mk_spec(4, "chr22", Some(501), None, 15), // touches chr22 tail -> merges
+        ];
+        let merged = coalesce_contiguous_specs(specs);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].partition_idx, 0);
+        assert_eq!(merged[0].estimated_bytes, 65);
+        assert_eq!(
+            merged[0].regions,
+            vec![
+                RegionRange {
+                    chrom: "chr21".into(),
+                    start: Some(100),
+                    end: Some(200),
+                },
+                RegionRange {
+                    chrom: "chr21".into(),
+                    start: Some(150),
+                    end: Some(300),
+                },
+                RegionRange {
+                    chrom: "chr21".into(),
+                    start: None,
+                    end: None, // [None..400] + [401..None] touches cleanly!
+                },
+                RegionRange {
+                    chrom: "chr22".into(),
+                    start: Some(1),
+                    end: None, // [1..500] + [501..None] touches cleanly!
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scale_up_handles_fewer_specs_than_slots() {
+        let specs = vec![
+            mk_spec(0, "chr1", Some(1), Some(100), 50),
+            mk_spec(1, "chr2", Some(1), Some(100), 100),
+            mk_spec(2, "chr3", Some(1), Some(100), 75),
+        ];
+        let cfg = VepAnnotateConfig {
+            vcf_path: "/in.vcf.gz".into(),
+            cache_dir: "/cache".into(),
+            fasta_path: None,
+            options_json: "{}".into(),
+            local_workers: 1,
+            desired_tasks: 2,
+            partitions_per_task: 2,
+            body_codec: BodyCodec::Zstd,
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(VepAnnotateExec::new(cfg, specs));
+        let session_cfg = SessionConfig::new();
+        let scaled = vep_annotate_scale_up_leaf_node_handler(ScaleUpLeafNodeEvent {
+            plan: &plan,
+            task_count: 2,
+            session_config: &session_cfg,
+        })
+        .unwrap()
+        .unwrap();
+        let exec = scaled.plan.downcast_ref::<VepAnnotateExec>().unwrap();
+
+        assert_eq!(exec.tasks.len(), 2);
+        let mut seen = Vec::new();
+        let mut empty_slots = 0usize;
+        for task in &exec.tasks {
+            assert_eq!(task.len(), 2);
+            for slot in task {
+                if slot.is_empty() {
+                    empty_slots += 1;
+                } else {
+                    for s in slot {
+                        seen.push(s.partition_idx);
+                    }
+                }
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert_eq!(empty_slots, 1);
     }
 
     #[test]

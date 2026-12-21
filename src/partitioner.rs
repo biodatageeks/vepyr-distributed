@@ -26,8 +26,11 @@ use std::path::Path;
 /// with `VEPYR_EXON_COST_WEIGHT` (`0` disables cost weighting).
 const DEFAULT_EXON_COST_WEIGHT: f64 = 0.10;
 
-/// Fallback exon-to-transcript row ratio used only if `exon/chrom_manifest.json`
-/// is absent while `transcript/chrom_manifest.json` exists.
+/// Approximate GRCh38 Ensembl human mean exon-to-transcript ratio (~9.0 exons
+/// per transcript across autosomes; e.g. chr1: 745k/83k = 9.0, chr2: 608k/64k
+/// = 9.5, chr17: 415k/45k = 9.2), used only as a fallback when
+/// `exon/chrom_manifest.json` is absent while `transcript/chrom_manifest.json`
+/// exists.
 const FALLBACK_EXONS_PER_TRANSCRIPT: f64 = 9.0;
 
 /// Serializable 1-based closed genomic interval (`None` = open bound).
@@ -166,23 +169,38 @@ pub fn plan_balanced_vcf_partitions_with_cache(
 
     if estimates.len() > 1 {
         let exon_beta = resolve_env_weight("VEPYR_EXON_COST_WEIGHT", DEFAULT_EXON_COST_WEIGHT, 2.0);
-        if exon_beta > 0.0
-            && let Some(exon_rows) =
-                cache_dir.and_then(|dir| load_manifest_exon_rows(Path::new(dir)))
+        if exon_beta == 0.0 {
+            log::info!("Partition cost weighting: disabled (VEPYR_EXON_COST_WEIGHT=0)");
+        } else if let Some((source, exon_rows)) =
+            cache_dir.and_then(|dir| load_manifest_exon_rows(Path::new(dir)))
         {
-            apply_contig_cost_weights(&mut estimates, &exon_rows, exon_beta);
+            let weighted_contigs = apply_contig_cost_weights(&mut estimates, &exon_rows, exon_beta);
+            match source {
+                ExonWeightSource::ExonManifest => log::info!(
+                    "Partition cost weighting: enabled (exon manifest, beta={exon_beta:.3}, weighted {weighted_contigs}/{} contigs)",
+                    estimates.len()
+                ),
+                ExonWeightSource::TranscriptManifestFallback => log::info!(
+                    "Partition cost weighting: enabled (approximate transcript manifest fallback x{FALLBACK_EXONS_PER_TRANSCRIPT:.1}, beta={exon_beta:.3}, weighted {weighted_contigs}/{} contigs)",
+                    estimates.len()
+                ),
+            }
+        } else {
+            log::info!(
+                "Partition cost weighting: disabled (no readable exon/transcript manifest on coordinator; using raw .tbi bytes)"
+            );
         }
     }
 
     let assignments: Vec<PartitionAssignment> =
         balance_partitions(estimates, target_partitions.max(1));
 
+    // Filter out empty (e.g. unmapped-tail-only) assignments BEFORE assigning
+    // `partition_idx` so indices are always dense `0..specs.len()` with no gaps.
     let specs = assignments
         .into_iter()
-        .enumerate()
-        .map(|(idx, pa)| BalancedPartitionSpec {
-            partition_idx: idx as u32,
-            regions: pa
+        .filter_map(|pa| {
+            let regions: Vec<RegionRange> = pa
                 .regions
                 .into_iter()
                 .filter(|r| !r.unmapped_tail)
@@ -191,22 +209,52 @@ pub fn plan_balanced_vcf_partitions_with_cache(
                     start: r.start.map(|v| v as i64),
                     end: r.end.map(|v| v as i64),
                 })
-                .collect(),
-            estimated_bytes: pa.total_estimated_bytes,
+                .collect();
+            if regions.is_empty() {
+                None
+            } else {
+                Some((regions, pa.total_estimated_bytes))
+            }
         })
-        .filter(|s| !s.regions.is_empty())
+        .enumerate()
+        .map(|(idx, (regions, estimated_bytes))| BalancedPartitionSpec {
+            partition_idx: idx as u32,
+            regions,
+            estimated_bytes,
+        })
         .collect();
 
     Ok(specs)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExonWeightSource {
+    ExonManifest,
+    TranscriptManifestFallback,
+}
+
+fn parse_env_weight(name: &str, raw: Option<&str>, default: f64, max: f64) -> f64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => {
+            let clamped = v.clamp(0.0, max);
+            if clamped != v {
+                log::warn!("{name}='{raw}' out of [0.0, {max}]; clamped to {clamped}");
+            }
+            clamped
+        }
+        _ => {
+            log::warn!("Ignoring invalid {name}='{raw}'; using default {default}");
+            default
+        }
+    }
+}
+
 fn resolve_env_weight(name: &str, default: f64, max: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(0.0, max))
-        .unwrap_or(default)
+    let raw = std::env::var(name).ok();
+    parse_env_weight(name, raw.as_deref(), default, max)
 }
 
 fn read_manifest_if_present(entity_dir: &Path, entity_name: &str) -> Option<ChromManifest> {
@@ -227,29 +275,27 @@ fn read_manifest_if_present(entity_dir: &Path, entity_name: &str) -> Option<Chro
     }
 }
 
-fn load_manifest_exon_rows(cache_dir: &Path) -> Option<HashMap<String, f64>> {
+fn load_manifest_exon_rows(cache_dir: &Path) -> Option<(ExonWeightSource, HashMap<String, f64>)> {
     if let Some(manifest) = read_manifest_if_present(&cache_dir.join("exon"), "exon") {
-        return Some(
-            manifest
-                .entries
-                .into_iter()
-                .map(|e| (canonical_chrom_label(&e.chrom), e.rows as f64))
-                .collect(),
-        );
+        let rows = manifest
+            .entries
+            .into_iter()
+            .map(|e| (canonical_chrom_label(&e.chrom), e.rows as f64))
+            .collect();
+        return Some((ExonWeightSource::ExonManifest, rows));
     }
     if let Some(manifest) = read_manifest_if_present(&cache_dir.join("transcript"), "transcript") {
-        return Some(
-            manifest
-                .entries
-                .into_iter()
-                .map(|e| {
-                    (
-                        canonical_chrom_label(&e.chrom),
-                        (e.rows as f64) * FALLBACK_EXONS_PER_TRANSCRIPT,
-                    )
-                })
-                .collect(),
-        );
+        let rows = manifest
+            .entries
+            .into_iter()
+            .map(|e| {
+                (
+                    canonical_chrom_label(&e.chrom),
+                    (e.rows as f64) * FALLBACK_EXONS_PER_TRANSCRIPT,
+                )
+            })
+            .collect();
+        return Some((ExonWeightSource::TranscriptManifestFallback, rows));
     }
     None
 }
@@ -258,11 +304,12 @@ fn apply_contig_cost_weights(
     estimates: &mut [RegionSizeEstimate],
     exon_rows: &HashMap<String, f64>,
     exon_beta: f64,
-) {
+) -> usize {
     if estimates.len() <= 1 || exon_beta <= 0.0 || exon_rows.is_empty() {
-        return;
+        return 0;
     }
 
+    let mut weighted_count = 0usize;
     for est in estimates.iter_mut() {
         if est.estimated_bytes == 0 {
             continue;
@@ -275,8 +322,10 @@ fn apply_contig_cost_weights(
             let exons_k_per_mb = (rows / 1_000.0) / (clen as f64 / 1_000_000.0);
             let mult = 1.0 + exon_beta * exons_k_per_mb;
             est.estimated_bytes = ((est.estimated_bytes as f64) * mult).round().max(1.0) as u64;
+            weighted_count += 1;
         }
     }
+    weighted_count
 }
 
 #[cfg(test)]
@@ -318,7 +367,8 @@ mod tests {
             ("chr13".to_string(), 142_500.0), // ~1.25 k exons/Mb
             ("chr19".to_string(), 359_800.0), // ~6.14 k exons/Mb
         ]);
-        apply_contig_cost_weights(&mut ests, &exon_rows, DEFAULT_EXON_COST_WEIGHT);
+        let weighted = apply_contig_cost_weights(&mut ests, &exon_rows, DEFAULT_EXON_COST_WEIGHT);
+        assert_eq!(weighted, 2);
         // chr13: ~1.125x, chr19: ~1.614x -> chr19/chr13 ~1.43x
         assert!(ests[0].estimated_bytes > 11_200_000 && ests[0].estimated_bytes < 11_300_000);
         assert!(ests[1].estimated_bytes > 16_050_000 && ests[1].estimated_bytes < 16_250_000);
@@ -356,7 +406,8 @@ mod tests {
             rows: 40_000,
         }]);
         tx_manifest.write_to_entity_dir(&tx_dir).unwrap();
-        let rows = load_manifest_exon_rows(tmp.path()).unwrap();
+        let (src, rows) = load_manifest_exon_rows(tmp.path()).unwrap();
+        assert_eq!(src, ExonWeightSource::TranscriptManifestFallback);
         assert_eq!(
             rows.get("chr19").copied(),
             Some(40_000.0 * FALLBACK_EXONS_PER_TRANSCRIPT)
@@ -371,7 +422,121 @@ mod tests {
             rows: 359_800,
         }]);
         ex_manifest.write_to_entity_dir(&ex_dir).unwrap();
-        let rows = load_manifest_exon_rows(tmp.path()).unwrap();
+        let (src, rows) = load_manifest_exon_rows(tmp.path()).unwrap();
+        assert_eq!(src, ExonWeightSource::ExonManifest);
         assert_eq!(rows.get("chr19").copied(), Some(359_800.0));
+    }
+
+    #[test]
+    fn exon_density_weighting_leaves_missing_manifest_contigs_unchanged() {
+        let mut ests = vec![
+            make_est("chr19", 10_000_000, 58_617_616),
+            make_est("chrY", 500_000, 57_227_415),
+            make_est("chrM", 50_000, 16_569),
+        ];
+        let exon_rows = HashMap::from([("chr19".to_string(), 359_800.0)]);
+        let weighted = apply_contig_cost_weights(&mut ests, &exon_rows, DEFAULT_EXON_COST_WEIGHT);
+        assert_eq!(weighted, 1);
+        assert!(ests[0].estimated_bytes > 16_000_000);
+        assert_eq!(ests[1].estimated_bytes, 500_000);
+        assert_eq!(ests[2].estimated_bytes, 50_000);
+    }
+
+    #[test]
+    fn weighted_balance_partitions_shifts_cuts_while_preserving_region_union() {
+        let base_ests = vec![
+            make_est("chr4", 11_000_000, 190_214_555),
+            make_est("chr13", 6_000_000, 114_364_328),
+            make_est("chr17", 4_100_000, 83_257_441),
+            make_est("chr19", 3_500_000, 58_617_616),
+        ];
+        let exon_rows = HashMap::from([
+            ("chr4".to_string(), 316_500.0),  // 1.66 k/Mb
+            ("chr13".to_string(), 142_500.0), // 1.25 k/Mb
+            ("chr17".to_string(), 414_900.0), // 4.98 k/Mb
+            ("chr19".to_string(), 359_800.0), // 6.14 k/Mb
+        ]);
+
+        let unweighted = balance_partitions(base_ests.clone(), 8);
+        let mut weighted_ests = base_ests.clone();
+        apply_contig_cost_weights(&mut weighted_ests, &exon_rows, DEFAULT_EXON_COST_WEIGHT);
+        let weighted = balance_partitions(weighted_ests, 8);
+
+        let bounds = |parts: &[PartitionAssignment]| -> Vec<(String, Option<u64>, Option<u64>)> {
+            parts
+                .iter()
+                .flat_map(|p| p.regions.iter().map(|r| (r.chrom.clone(), r.start, r.end)))
+                .collect()
+        };
+        assert_ne!(
+            bounds(&unweighted),
+            bounds(&weighted),
+            "exon-density weighting must shift multi-contig split boundaries"
+        );
+
+        let expected_lens = HashMap::from([
+            ("chr4", 190_214_555u64),
+            ("chr13", 114_364_328u64),
+            ("chr17", 83_257_441u64),
+            ("chr19", 58_617_616u64),
+        ]);
+        type Span = (Option<u64>, Option<u64>);
+        for (label, parts) in [("unweighted", &unweighted), ("weighted", &weighted)] {
+            let mut by_chrom: HashMap<&str, Vec<Span>> = HashMap::new();
+            for p in parts {
+                for r in &p.regions {
+                    by_chrom
+                        .entry(r.chrom.as_str())
+                        .or_default()
+                        .push((r.start, r.end));
+                }
+            }
+            assert_eq!(by_chrom.len(), expected_lens.len(), "{label} contig count");
+            for (chrom, &clen) in &expected_lens {
+                let segs = &by_chrom[chrom];
+                assert!(!segs.is_empty());
+                if segs.len() == 1 {
+                    assert!(
+                        segs[0] == (None, None) || segs[0] == (Some(1), Some(clen)),
+                        "{label} {chrom} single span mismatch: {:?}",
+                        segs[0]
+                    );
+                } else {
+                    assert!(
+                        segs[0].0.is_none() || segs[0].0 == Some(1),
+                        "{label} {chrom} must start at 1/None: {:?}",
+                        segs[0]
+                    );
+                    for pair in segs.windows(2) {
+                        let prev_end = pair[0].1.expect("interior segment must have end");
+                        let next_start = pair[1].0.expect("following segment must have start");
+                        assert_eq!(
+                            next_start,
+                            prev_end + 1,
+                            "{label} {chrom} gap or overlap between {:?} and {:?}",
+                            pair[0],
+                            pair[1]
+                        );
+                    }
+                    let last = segs.last().unwrap();
+                    assert!(
+                        last.1.is_none() || last.1 == Some(clen),
+                        "{label} {chrom} must end at {clen}/None: {:?}",
+                        last
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_env_weight_handles_valid_invalid_and_clamped_values() {
+        assert_eq!(parse_env_weight("X", None, 0.10, 2.0), 0.10);
+        assert_eq!(parse_env_weight("X", Some("0"), 0.10, 2.0), 0.0);
+        assert_eq!(parse_env_weight("X", Some("0.25"), 0.10, 2.0), 0.25);
+        assert_eq!(parse_env_weight("X", Some("0,1"), 0.10, 2.0), 0.10);
+        assert_eq!(parse_env_weight("X", Some("NaN"), 0.10, 2.0), 0.10);
+        assert_eq!(parse_env_weight("X", Some("5.0"), 0.10, 2.0), 2.0);
+        assert_eq!(parse_env_weight("X", Some("-1.0"), 0.10, 2.0), 0.0);
     }
 }
