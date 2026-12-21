@@ -25,7 +25,7 @@ use vepyr_distributed::annotate_exec::{
 };
 use vepyr_distributed::bgzf::{BGZF_EOF, BGZF_LEVEL, BgzfEncoder};
 use vepyr_distributed::cache_build::build_distributed_cache;
-use vepyr_distributed::partitioner::plan_balanced_vcf_partitions;
+use vepyr_distributed::partitioner::plan_balanced_vcf_partitions_with_cache;
 use vepyr_distributed::{
     TempFileGuard, build_coordinator_context, ensure_plan_uses_workers,
     ensure_single_worker_allowed,
@@ -332,7 +332,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let t_part = Instant::now();
-            let specs = plan_balanced_vcf_partitions(&vcf, target_parts, chrom.as_deref())?;
+            let specs = plan_balanced_vcf_partitions_with_cache(
+                &vcf,
+                target_parts,
+                chrom.as_deref(),
+                Some(&cache),
+            )?;
             let part_s = t_part.elapsed().as_secs_f64();
 
             log::info!(
